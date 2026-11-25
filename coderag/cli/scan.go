@@ -99,7 +99,10 @@ func scanCmd(c *cli.Context) error {
 		return fmt.Errorf("directory not found: %s", inputDir)
 	}
 
-	ws := projectName(inputDir)
+	ws, err := resolveWorkspace(c, inputDir)
+	if err != nil {
+		return err
+	}
 	clean := c.Bool("clean")
 
 	ctx := context.Background()

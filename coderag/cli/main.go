@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/briandowns/spinner"
 	"github.com/coderag/crud"
 	"github.com/coderag/graph"
+	"github.com/coderag/registry"
 	"github.com/coderag/status"
 	"github.com/coderag/watcher"
 	"github.com/urfave/cli/v2"
@@ -78,12 +80,26 @@ func main() {
 				Usage:  "Start Docker services + file watcher",
 				Action: startCmd,
 				Args:   false,
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:    "workspace",
+						Aliases: []string{"w"},
+						Usage:   "Workspace name (default: project folder basename)",
+					},
+				},
 			},
 			{
 				Name:   "mcp",
 				Usage:  "Start MCP stdio↔SSE bridge for a project directory",
 				Action: mcpCmd,
 				Args:   true,
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:    "workspace",
+						Aliases: []string{"w"},
+						Usage:   "Workspace name (default: project folder basename)",
+					},
+				},
 			},
 			{
 				Name:   "scan",
@@ -95,6 +111,11 @@ func main() {
 						Name:    "clean",
 						Aliases: []string{"c"},
 						Usage:   "Clear all existing data in LightRAG before scanning",
+					},
+					&cli.StringFlag{
+						Name:    "workspace",
+						Aliases: []string{"w"},
+						Usage:   "Workspace name (default: project folder basename)",
 					},
 				},
 			},
@@ -129,6 +150,10 @@ func main() {
 						Usage:   "Number of worker threads",
 						EnvVars: []string{"WATCHER_WORKERS"},
 						Value:   "4",
+					},
+					&cli.StringFlag{
+						Name:  "workspace",
+						Usage: "Workspace name (default: project folder basename)",
 					},
 				},
 			},
@@ -187,6 +212,20 @@ func main() {
 						Usage:  "Set the focused project (path or id)",
 						Action: projectsFocusCmd,
 						Args:   true,
+						Flags: []cli.Flag{
+							&cli.StringFlag{
+								Name:    "url",
+								Aliases: []string{"u"},
+								Usage:   "LightRAG API URL",
+								EnvVars: []string{"LIGHTRAG_URL"},
+								Value:   "http://localhost:9621",
+							},
+							&cli.StringFlag{
+								Name:    "workspace",
+								Aliases: []string{"w"},
+								Usage:   "Workspace name (default: project folder basename)",
+							},
+						},
 					},
 					{
 						Name:   "forget",
@@ -204,6 +243,11 @@ func main() {
 }
 
 func ensureMCP(ctx context.Context, workspace string) error {
+	// Source-root switching is handled by the host MCP reading the focused project
+	// from the host registry; the CLI does not pass workspace to the host MCP.
+	_ = workspace
+
+	// Fast path: if localhost:9622/health returns status < 400, MCP is already healthy.
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost:9622/health", nil)
 	if err != nil {
 		return err
@@ -211,21 +255,40 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	resp, err := http.DefaultClient.Do(req)
 	if err == nil && resp.StatusCode < 400 {
 		resp.Body.Close()
+		if !quietMode {
+			log.Print("MCP is healthy")
+		}
 		return nil
 	}
 	if resp != nil {
 		resp.Body.Close()
 	}
 
-	if !quietMode {
-		log.Print("MCP not reachable at :9622, ensuring Docker services are up...")
+	// MCP not reachable — launch the host-side Python MCP server detached.
+	// The host MCP reads the focused project from the host registry for get_source
+	// and contacts LightRAG over HTTP at localhost:9621.
+	interp := os.Getenv("PYTHON_PATH")
+	if interp == "" {
+		interp = "python"
 	}
-	if err := ensureLightRAG(ctx, workspace); err != nil {
-		return err
+	cmd := exec.Command(interp, "-m", "coderag_mcp.sse_server")
+	cmd.Env = append(os.Environ(),
+		"LIGHTRAG_URL=http://localhost:9621",
+		"MCP_HOST=127.0.0.1",
+		"MCP_PORT=9622",
+	)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if runtime.GOOS == "windows" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008} // DETACHED_PROCESS
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch host MCP: %w", err)
 	}
 
+	// Poll localhost:9622/health until healthy or timeout (60 s).
 	s := spinner.New(spinner.CharSets[11], 100*time.Millisecond)
-	s.Suffix = " Waiting for MCP SSE to become healthy..."
+	s.Suffix = " Waiting for host MCP SSE to become healthy..."
 	s.Writer = os.Stderr
 	if !quietMode {
 		s.Start()
@@ -241,7 +304,7 @@ func ensureMCP(ctx context.Context, workspace string) error {
 			if !quietMode {
 				s.Stop()
 			}
-			return fmt.Errorf("timeout waiting for MCP at http://localhost:9622/health")
+			return fmt.Errorf("timeout waiting for host MCP at http://localhost:9622/health")
 		case <-ticker.C:
 			req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost:9622/health", nil)
 			resp, err := http.DefaultClient.Do(req)
@@ -250,7 +313,7 @@ func ensureMCP(ctx context.Context, workspace string) error {
 				if resp.StatusCode < 400 {
 					if !quietMode {
 						s.Stop()
-						log.Print("MCP SSE is healthy")
+						log.Print("host MCP SSE is healthy")
 					}
 					return nil
 				}
@@ -259,37 +322,52 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	}
 }
 
-func ensureLightRAG(ctx context.Context, workspace string) error {
-	// Check if LightRAG is already running with the correct workspace
+// lightRAGWorkspace returns the workspace reported by a healthy LightRAG
+// server and whether the server responded successfully at all.
+func lightRAGWorkspace(ctx context.Context) (string, bool) {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost:9621/health", nil)
-	if err == nil {
-		resp, err := http.DefaultClient.Do(req)
-		if err == nil && resp.StatusCode < 400 {
-			var health struct {
-				Configuration struct {
-					Workspace string `json:"workspace"`
-				} `json:"configuration"`
+	if err != nil {
+		return "", false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", false
+	}
+	var health struct {
+		Configuration struct {
+			Workspace string `json:"workspace"`
+		} `json:"configuration"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&health) != nil {
+		return "", false
+	}
+	return health.Configuration.Workspace, true
+}
+
+func ensureLightRAG(ctx context.Context, workspace string) error {
+	active, healthy := lightRAGWorkspace(ctx)
+	if healthy {
+		if workspace == "" || active == workspace {
+			if !quietMode {
+				log.Printf("LightRAG is healthy (workspace: '%s')", active)
 			}
-			if json.NewDecoder(resp.Body).Decode(&health) == nil {
-				resp.Body.Close()
-				if workspace == "" || health.Configuration.Workspace == workspace {
-					if !quietMode {
-						log.Printf("LightRAG is healthy (workspace: '%s')", health.Configuration.Workspace)
-					}
-					return nil
-				}
-				if !quietMode {
-					log.Printf("Workspace mismatch: container has '%s', need '%s'", health.Configuration.Workspace, workspace)
-				}
-			} else {
-				resp.Body.Close()
-			}
-		} else if resp != nil {
-			resp.Body.Close()
+			return nil
 		}
+		// Hot-swap the graph workspace in-process; no container restart needed.
+		if !quietMode {
+			log.Printf("Switching LightRAG workspace '%s' -> '%s' (no restart)", active, workspace)
+		}
+		if err := crud.NewConfig().SetWorkspace(workspace); err != nil {
+			return fmt.Errorf("switch workspace: %w", err)
+		}
+		return nil
 	}
 
-	// Need to restart with the correct workspace
+	// Server is not reachable: start the containers, then wait for health.
 	composeFile := findComposeFile()
 	if composeFile == "" {
 		return fmt.Errorf("docker-compose.yml not found; run coderag from the codeRAG repo root or set CODERAG_COMPOSE=<path>")
@@ -299,20 +377,12 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 		log.Printf("Starting Docker services with workspace '%s'...", workspace)
 	}
 
-	// Stop existing containers first (silently)
-	downCmd := composeCmd(ctx, "-f", composeFile, "down")
-	downCmd.Stdout = nil
-	downCmd.Stderr = nil
-	_ = downCmd.Run()
-
-	// Start with the correct workspace (silently)
 	upCmd := composeCmd(ctx, "-f", composeFile, "up", "-d")
 	upCmd.Env = append(os.Environ(), "WORKSPACE="+workspace)
 	if err := upCmd.Run(); err != nil {
 		return fmt.Errorf("docker compose failed: %w", err)
 	}
 
-	// Spinner while waiting for health
 	s := spinner.New(spinner.CharSets[11], 100*time.Millisecond)
 	s.Suffix = " Waiting for LightRAG to become healthy..."
 	s.Writer = os.Stderr
@@ -332,20 +402,14 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 			}
 			return fmt.Errorf("timeout waiting for LightRAG at http://localhost:9621/health")
 		case <-ticker.C:
-			req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost:9621/health", nil)
-			resp, err := http.DefaultClient.Do(req)
-			if err == nil {
-				resp.Body.Close()
-				if resp.StatusCode < 400 {
-					if !quietMode {
-						s.Stop()
-						log.Print("LightRAG is healthy")
-					}
-					// Save Docker logs after successful start
-					coderagDir := filepath.Join(filepath.Dir(composeFile), ".coderag")
-					_ = captureDockerLogs(filepath.Join(coderagDir, "docker-logs"))
-					return nil
+			if _, ok := lightRAGWorkspace(ctx); ok {
+				if !quietMode {
+					s.Stop()
+					log.Print("LightRAG is healthy")
 				}
+				coderagDir := filepath.Join(filepath.Dir(composeFile), ".coderag")
+				_ = captureDockerLogs(filepath.Join(coderagDir, "docker-logs"))
+				return nil
 			}
 		}
 	}
@@ -508,7 +572,10 @@ func startCmd(c *cli.Context) error {
 		return fmt.Errorf("directory not found: %s", inputDir)
 	}
 
-	ws := projectName(inputDir)
+	ws, err := resolveWorkspace(c, inputDir)
+	if err != nil {
+		return err
+	}
 	ctx := context.Background()
 	if err := ensureLightRAG(ctx, ws); err != nil {
 		return fmt.Errorf("failed to start LightRAG: %w", err)
@@ -623,8 +690,16 @@ func watchCmd(c *cli.Context) error {
 	restoreRep := status.SetDefault(rep)
 	defer restoreRep()
 	rep.Stage("watch", "watch session started: %s", inputDir)
-	wsName := projectName(inputDir)
+	wsName, err := resolveWorkspace(c, inputDir)
+	if err != nil {
+		return err
+	}
 	pushProjectStart(inputDir, wsName, "csharp", lightragURL)
+
+	// Best-effort graph workspace switch so the graph follows the focused project.
+	cc := crud.NewConfig()
+	cc.BaseURL = lightragURL
+	_ = cc.SetWorkspace(wsName)
 
 	w, err := watcher.NewWatcher(cfg)
 	if err != nil {
@@ -848,10 +923,18 @@ func mcpCmd(c *cli.Context) error {
 		return fmt.Errorf("directory not found: %s", inputDir)
 	}
 
-	ws := projectName(inputDir)
+	ws, err := resolveWorkspace(c, inputDir)
+	if err != nil {
+		return err
+	}
 	ctx := context.Background()
 	if err := ensureMCP(ctx, ws); err != nil {
 		return fmt.Errorf("failed to ensure MCP services: %w", err)
+	}
+
+	cc := crud.NewConfig()
+	if err := cc.SetWorkspace(ws); err != nil {
+		log.Printf("Warning: could not switch graph workspace to '%s': %v", ws, err)
 	}
 
 	go startWatchdogBackground(inputDir)
@@ -885,15 +968,50 @@ func startWatchdogBackground(inputDir string) {
 }
 
 func projectName(inputDir string) string {
-	name := filepath.Base(inputDir)
-	name = strings.TrimSuffix(name, filepath.Ext(name))
-	name = strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' {
-			return '_'
+	return registry.WorkspaceFromPath(inputDir)
+}
+
+// resolveWorkspace determines the workspace name for a project directory.
+// It resolves explicit --workspace overrides, rejects workspace collisions,
+// persists explicit overrides, and focuses the resolved project.
+func resolveWorkspace(c *cli.Context, inputDir string) (string, error) {
+	abs, err := filepath.Abs(inputDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", err)
+	}
+	reg := registry.New(registry.DefaultPath())
+	id := registry.NewID(abs)
+	p, found := reg.Get(id)
+	if !found {
+		p = registry.Project{ID: id, Path: abs, Name: registry.WorkspaceFromPath(abs)}
+	}
+	explicit := strings.TrimSpace(c.String("workspace"))
+	if explicit != "" {
+		p.Workspace = explicit
+	}
+	ws := reg.EffectiveWorkspace(p)
+
+	// Reject a collision before any stub or override is persisted.
+	if conflicts := reg.WorkspaceCollisions(ws, id); len(conflicts) > 0 {
+		return "", fmt.Errorf(
+			"workspace %q is already used by project %q (%s); choose a unique --workspace",
+			ws, conflicts[0].Name, conflicts[0].Path,
+		)
+	}
+
+	if !found {
+		if _, err := reg.Upsert(p, nil); err != nil {
+			return "", fmt.Errorf("persist project: %w", err)
 		}
-		return r
-	}, name)
-	return name
+	} else if explicit != "" {
+		if err := reg.SetWorkspace(id, explicit); err != nil {
+			return "", fmt.Errorf("set workspace: %w", err)
+		}
+	}
+	if err := reg.SetFocused(id); err != nil {
+		return "", fmt.Errorf("set focus: %w", err)
+	}
+	return ws, nil
 }
 
 func captureDockerLogs(logsDir string) error {

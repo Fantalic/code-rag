@@ -8,6 +8,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/coderag/crud"
 	"github.com/coderag/projects"
 	"github.com/coderag/registry"
 	"github.com/urfave/cli/v2"
@@ -45,20 +46,32 @@ func projectsFocusCmd(c *cli.Context) error {
 	}
 	reg := registry.New(registry.DefaultPath())
 
-	// Resolve as path (derive id) or as existing id.
+	// Resolve as path (derive id) or as existing id, keeping the project path.
 	var id string
+	var projPath string
 	if existing, ok := reg.Get(target); ok {
 		id = existing.ID
+		projPath = existing.Path
 	} else if proj := findProjectByPath(reg, target); proj.ID != "" {
 		id = proj.ID
+		projPath = proj.Path
 	} else {
-		// Treat as path: derive id and create an unsaved entry only if needed.
+		// Treat as path: derive id and use the supplied target as the path.
 		id = registry.NewID(target)
+		projPath = target
 	}
-	if err := reg.SetFocused(id); err != nil {
+
+	// Resolve workspace (also sets focus in the registry).
+	ws, err := resolveWorkspace(c, projPath)
+	if err != nil {
 		return err
 	}
-	// Best-effort mirror push.
+
+	// Read back the freshly persisted state (resolveWorkspace opens its own
+	// registry instance, so a separate handle is needed to see the override).
+	mirrorReg := registry.New(registry.DefaultPath())
+
+	// Best-effort mirror push to the server project registry.
 	base := c.String("url")
 	if base == "" {
 		base = os.Getenv("LIGHTRAG_URL")
@@ -66,11 +79,26 @@ func projectsFocusCmd(c *cli.Context) error {
 	if base != "" {
 		pc := projects.New(base)
 		defer pc.Close()
-		if err := pc.FocusPOST(id); err != nil {
-			fmt.Printf("Warning: could not sync focus to server: %v\n", err)
+		saved, _ := mirrorReg.Get(id)
+		if err := pc.Push(saved, true); err != nil {
+			fmt.Printf("Warning: could not sync project to server: %v\n", err)
 		}
 	}
-	proj, _ := reg.Get(id)
+
+	// Switch the active graph workspace to match the focused project.
+	if projPath != "" {
+		cc := crud.NewConfig()
+		if base != "" {
+			cc.BaseURL = base
+		}
+		if err := cc.SetWorkspace(ws); err != nil {
+			fmt.Printf("Warning: could not switch graph workspace to '%s': %v\n", ws, err)
+		} else if !quietMode {
+			fmt.Printf("graph workspace: %s\n", ws)
+		}
+	}
+
+	proj, _ := mirrorReg.Get(id)
 	fmt.Printf("focused: %s (%s)\n", proj.Name, proj.ID)
 	return nil
 }

@@ -28,6 +28,8 @@ services:
     restart: unless-stopped
 
   mcp:
+    # Host-side Python MCP is the default on :9622; container MCP is opt-in for debugging.
+    profiles: ["container-mcp"]
     build:
       context: .
       dockerfile: Dockerfile

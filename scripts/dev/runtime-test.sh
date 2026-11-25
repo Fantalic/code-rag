@@ -4,13 +4,15 @@
 # E:\programme\Git\usr\bin\sh.exe) or any POSIX shell.
 #
 # Behaviour:
-#   1. docker compose down (kills any running stack)
-#   2. docker compose build  (unless --skip-build)
-#   3. docker compose up -d  with WORKSPACE=<project basename>
-#   4. wait for LightRAG /health
-#   5. run `coderag scan` against PROJECT_DIR
-#   6. test CLI graph files | deps | cycles
-#   7. test MCP tools via scripts/dev/mcp_probe.py (SSE JSON-RPC)
+#   1. If the stack is already healthy: switch the active LightRAG workspace
+#      in place via POST /workspace (no container teardown) and remember the
+#      prior workspace; restore it on exit via a trap.
+#      If the stack is down: build (unless --skip-build) and start it with
+#      WORKSPACE=<project basename> (fresh-setup path).
+#   2. wait for LightRAG /health
+#   3. run `coderag scan` against PROJECT_DIR
+#   4. test CLI graph files | deps | cycles
+#   5. test MCP tools via scripts/dev/mcp_probe.py (SSE JSON-RPC)
 #
 # Output mode:
 #   By default, only summaries are printed (one line per probe).
@@ -99,22 +101,41 @@ vlog() {
     fi
 }
 
-# --- 1. Stop existing containers ------------------------------------------
-if [ "$DO_STOP" = "1" ]; then
-    echo "[..] Stopping Docker services ..."
-    WORKSPACE="$WORKSPACE" docker compose down 2>&1 | tail -n 5 || true
+# --- 1. Ensure LightRAG is up, then switch workspace non-destructively -----
+# When the stack is already healthy we switch in place via POST /workspace and
+# restore the prior workspace on exit, so a test run never destroys the live
+# graph. When the stack is down we fall back to the original build+start path.
+STACK_WAS_UP=0
+PRIOR_WS=""
+if curl -sf http://localhost:9621/health >/dev/null 2>&1; then
+    STACK_WAS_UP=1
+    PRIOR_WS=$(curl -sf http://localhost:9621/health 2>/dev/null | "$PY" -c "import json,sys; print(json.load(sys.stdin).get('configuration',{}).get('workspace',''))" 2>/dev/null || true)
 fi
 
-# --- 2. Build image -------------------------------------------------------
-if [ "$SKIP_BUILD" != "1" ]; then
-    echo "[..] Rebuilding Docker image ..."
-    docker compose build 2>&1 | grep -E "DONE|ERROR|FAIL" || true
-    echo "[OK] Docker image rebuilt"
-fi
+restore_workspace() {
+    if [ "$STACK_WAS_UP" = "1" ] && [ -n "$PRIOR_WS" ] && [ "$PRIOR_WS" != "$WORKSPACE" ]; then
+        echo "[..] Restoring LightRAG workspace '$PRIOR_WS' ..."
+        curl -sf -X POST -H "Content-Type: application/json" \
+            -d "{\"workspace\":\"$PRIOR_WS\"}" \
+            http://localhost:9621/workspace >/dev/null 2>&1 || true
+    fi
+}
+trap restore_workspace EXIT INT TERM
 
-# --- 3. Start containers with WORKSPACE -----------------------------------
-echo "[..] Starting Docker services (WORKSPACE=$WORKSPACE) ..."
-WORKSPACE="$WORKSPACE" docker compose up -d 2>&1 | tail -n 5 || true
+if [ "$STACK_WAS_UP" = "1" ]; then
+    echo "[..] Stack already up; switching workspace '${PRIOR_WS:-?}' -> '$WORKSPACE' (no restart) ..."
+    curl -sf -X POST -H "Content-Type: application/json" \
+        -d "{\"workspace\":\"$WORKSPACE\"}" \
+        http://localhost:9621/workspace >/dev/null 2>&1 || true
+else
+    if [ "$SKIP_BUILD" != "1" ]; then
+        echo "[..] Rebuilding Docker image ..."
+        docker compose build 2>&1 | grep -E "DONE|ERROR|FAIL" || true
+        echo "[OK] Docker image rebuilt"
+    fi
+    echo "[..] Starting Docker services (WORKSPACE=$WORKSPACE) ..."
+    WORKSPACE="$WORKSPACE" docker compose up -d 2>&1 | tail -n 5 || true
+fi
 
 # --- 4. Wait for LightRAG health ------------------------------------------
 echo "[..] Waiting for LightRAG ..."
@@ -382,6 +403,34 @@ try:
 except Exception as e:
     print(f'ERROR: parse: {e}')
 "
+
+    # Assert dead_code results for the known TestApp graph. Custom workspaces
+    # skip these assertions: their dead-code count is not known in advance.
+    if [ "$WORKSPACE" = "TestApp" ]; then
+        raw=$(call_probe "dead_code" '{"min_age_days":0}' || true)
+        count=$(printf '%s' "$raw" | "$PY" -c "
+import json,sys
+try:
+    d=json.loads(sys.stdin.read())
+    print(d.get('result',{}).get('total',-1))
+except Exception:
+    print(-1)
+" 2>/dev/null || echo "-1")
+        if [ "$count" = "-1" ]; then
+            echo "  dead_code(assert): ERROR (no count in response)"
+            exit 1
+        fi
+        if [ "$count" = "0" ]; then
+            echo "  dead_code(assert): ERROR (expected non-empty dead_code result)"
+            exit 1
+        fi
+        # A clean graph is deterministic: exactly four known dead symbols.
+        if [ "$CLEAN" = "1" ] && [ "$count" != "4" ]; then
+            echo "  dead_code(assert): ERROR (expected 4 under --clean, got $count)"
+            exit 1
+        fi
+        echo "  dead_code(assert): OK ($count dead)"
+    fi
 
     # --- Practicality-fix probes: notes round-trip, overview guards, query_codebase,
     #     coverage + changelog sidecars, get_source. Loosely asserted: those tools

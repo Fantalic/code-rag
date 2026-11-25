@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type Project struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
 	Path          string         `json:"path"`
+	Workspace     string         `json:"workspace,omitempty"` // explicit override; empty means derive from Path
 	Kind          string         `json:"kind,omitempty"` // "csharp", "mixed", etc.
 	CreatedAt     int64          `json:"created_at"`
 	LastScanAt    int64          `json:"last_scan_at,omitempty"`
@@ -87,6 +89,21 @@ func NewID(path string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// WorkspaceFromPath derives the default workspace name from a project path.
+// It uses the directory basename, strips the file extension, and replaces
+// spaces and tabs with underscores.
+func WorkspaceFromPath(path string) string {
+	name := filepath.Base(path)
+	name = strings.TrimSuffix(name, filepath.Ext(name))
+	name = strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' {
+			return '_'
+		}
+		return r
+	}, name)
+	return name
+}
+
 // List returns a snapshot of all projects sorted by most-recent scan.
 func (r *Registry) List() []Project {
 	r.mu.RLock()
@@ -118,6 +135,65 @@ func (r *Registry) Get(id string) (Project, bool) {
 	return *p, true
 }
 
+// FindByPath derives the id from a path and delegates to Get.
+func (r *Registry) FindByPath(path string) (Project, bool) {
+	return r.Get(NewID(path))
+}
+
+// EffectiveWorkspace returns the explicit override when set, otherwise
+// the name derived from the project's Path.
+func (r *Registry) EffectiveWorkspace(p Project) string {
+	if w := strings.TrimSpace(p.Workspace); w != "" {
+		return w
+	}
+	return WorkspaceFromPath(p.Path)
+}
+
+// SetWorkspace updates the workspace override for a project.
+// An empty workspace value is rejected.
+func (r *Registry) SetWorkspace(id, workspace string) error {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return fmt.Errorf("workspace cannot be empty")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.items[id]
+	if !ok {
+		return fmt.Errorf("project %q not found", id)
+	}
+	if p.Workspace == workspace {
+		return nil
+	}
+	p.Workspace = workspace
+	if r.filePath != "" {
+		if err := r.saveLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WorkspaceCollisions returns all projects whose effective workspace
+// matches the given value, excluding the optional excludeID.
+func (r *Registry) WorkspaceCollisions(workspace, excludeID string) []Project {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Project
+	for _, p := range r.items {
+		if p.ID == excludeID {
+			continue
+		}
+		if r.EffectiveWorkspace(*p) == workspace {
+			out = append(out, *p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // Upsert inserts or updates a project and persists to disk.
 // deltaCounts (may be nil) is merged into TotalCounts.
 func (r *Registry) Upsert(p Project, deltaCounts map[string]int) (Project, error) {
@@ -142,18 +218,21 @@ func (r *Registry) Upsert(p Project, deltaCounts map[string]int) (Project, error
 		}
 		p.CreatedAt = existing.CreatedAt
 		p.ScanCount = existing.ScanCount
+		if p.Workspace == "" {
+			p.Workspace = existing.Workspace
+		}
 	}
 
 	if deltaCounts != nil {
-if p.TotalCounts == nil {
-		p.TotalCounts = make(map[string]int, len(deltaCounts))
-	}
-	for k, v := range deltaCounts {
-		p.TotalCounts[k] += v
-	}
+		if p.TotalCounts == nil {
+			p.TotalCounts = make(map[string]int, len(deltaCounts))
+		}
+		for k, v := range deltaCounts {
+			p.TotalCounts[k] += v
+		}
 
-	// Every upsert with deltaCounts = one scan completion recorded.
-	p.ScanCount++
+		// Every upsert with deltaCounts = one scan completion recorded.
+		p.ScanCount++
 	}
 
 	r.items[p.ID] = &p

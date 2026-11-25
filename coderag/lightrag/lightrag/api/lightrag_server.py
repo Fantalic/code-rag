@@ -806,7 +806,16 @@ def create_app(args):
         store as coderag_projects_store,
     )
 
-    app.include_router(create_coderag_projects_routes(api_key))
+    async def _focus_project_workspace(workspace: str) -> None:
+        # Focus switches the active graph in-process, same mechanism as POST /workspace.
+        new_rag = _build_rag(workspace=workspace)
+        await new_rag.initialize_storages()
+        rag_proxy.set(new_rag)
+        logger.info(f"Focus switched workspace to '{workspace}'")
+
+    app.include_router(
+        create_coderag_projects_routes(api_key, focus_workspace=_focus_project_workspace)
+    )
 
     # Hydrate the server-side project mirror from the host-CLI registry file
     # on startup. Failures are logged but never block startup.

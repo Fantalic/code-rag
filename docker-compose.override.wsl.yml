@@ -19,6 +19,8 @@ services:
       LLM_BINDING_API_KEY: unused
 
   mcp:
+    # Applies only when the container-mcp profile is enabled.
+    profiles: ["container-mcp"]
     volumes:
       # The target path must equal the absolute path stored by the WSL CLI so
       # `get_source` resolves correctly against SOURCE_ROOT.

@@ -22,7 +22,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -55,6 +55,7 @@ class Project(BaseModel):
     id: str = Field(..., min_length=1, max_length=64)
     name: str = ""
     path: str = Field(default="")
+    workspace: str = ""
     kind: str = ""
     created_at: float = 0.0
     last_scan_at: float = 0.0
@@ -208,7 +209,10 @@ store = _ProjectStore()
 # ─── Router factory ───────────────────────────────────────────────────────
 
 
-def create_coderag_projects_routes(api_key: Optional[str] = None) -> APIRouter:
+def create_coderag_projects_routes(
+    api_key: Optional[str] = None,
+    focus_workspace: Optional[Callable[[str], Awaitable[None]]] = None,
+) -> APIRouter:
     combined_auth = get_combined_auth_dependency(api_key)
     router = APIRouter(tags=[router_factory_tag], dependencies=[Depends(combined_auth)])
 
@@ -230,7 +234,20 @@ def create_coderag_projects_routes(api_key: Optional[str] = None) -> APIRouter:
 
     @router.post("/coderag/projects/{project_id}/focus")
     async def focus_project(project_id: str) -> Dict[str, Any]:
-        return {"project": store.focus(project_id)}
+        result = store.focus(project_id)
+        # Prefer the persisted workspace override from the CLI registry;
+        # fall back to basename derivation so focusing still switches the
+        # active graph, matching the CLI's projectName() rule.
+        if focus_workspace is not None:
+            ws_name = str(result.get("workspace") or "").strip()
+            if not ws_name:
+                ws_path = (result.get("path") or "").replace("\\", "/")
+                if ws_path:
+                    ws_name = os.path.splitext(ws_path.rstrip("/").rsplit("/", 1)[-1])[0]
+                    ws_name = ws_name.replace(" ", "_").replace("\t", "_")
+            if ws_name:
+                await focus_workspace(ws_name)
+        return {"project": result}
 
     @router.delete("/coderag/projects/{project_id}")
     async def delete_project(project_id: str) -> Dict[str, str]:

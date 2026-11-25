@@ -102,6 +102,9 @@ if [ -n "$PY" ]; then
     RESP=$($PY "$SCRIPT_DIR/mcp_probe.py" get_nodes '{"entity_type":"class"}' 2>&1)
     echo "  get_nodes(entity_type=class) -> $RESP" | head -c 300
     echo
+    RESP=$($PY "$SCRIPT_DIR/mcp_probe.py" dead_code '{"min_age_days":0}' 2>&1)
+    echo "  dead_code() -> $RESP" | head -c 300
+    echo
 else
     echo "(no python, skipping)"
 fi

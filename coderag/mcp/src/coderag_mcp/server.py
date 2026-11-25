@@ -436,6 +436,33 @@ async def what_changed(
     }
 
 
+def _resolve_source_root() -> str:
+    """Resolve the active project's source root from the host registry focus.
+
+    The host-side MCP reads the CLI's focused project path so `get_source`
+    follows `coderag projects focus` without a restart. SOURCE_ROOT remains
+    a fallback for deployments that do not share the host registry.
+    """
+    reg_file = os.getenv("CODERAG_REGISTRY_FILE", "").strip()
+    if not reg_file:
+        reg_file = os.path.join(os.path.expanduser("~"), ".coderag", "projects.json")
+    current_file = os.path.splitext(reg_file)[0] + ".current.json"
+    try:
+        with open(current_file, encoding="utf-8") as fh:
+            focused_id = (json.load(fh) or {}).get("id", "")
+        if focused_id:
+            with open(reg_file, encoding="utf-8") as fh:
+                projects = (json.load(fh) or {}).get("projects", [])
+            for project in projects:
+                if project.get("id") == focused_id:
+                    path = str(project.get("path", "")).strip()
+                    if path and os.path.isdir(path):
+                        return path
+    except (OSError, ValueError, TypeError):
+        pass
+    return os.getenv("SOURCE_ROOT", "").strip()
+
+
 @mcp_server.tool(name="get_source")
 async def get_source(
     entity_name: str = "",
@@ -444,15 +471,15 @@ async def get_source(
     end_line: int = 0,
     max_lines: int = 120,
 ) -> dict:
-    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. Pass `entity_name` alone (span + file resolved from the graph), or `file_path` + optional explicit `start_line`/`end_line`. Requires SOURCE_ROOT to point at the analyzed workspace (bind-mount it into the container). See `coderag --agent-help`."""
-    root = os.getenv("SOURCE_ROOT", "").strip()
+    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. The source root follows the focused project in the CLI registry; SOURCE_ROOT is a fallback. See `coderag --agent-help`."""
+    root = _resolve_source_root()
     if not root:
         return _error(
             "get_source",
             RuntimeError(
-                "SOURCE_ROOT is not configured. Bind-mount the analyzed repo "
-                "read-only into the MCP container and set SOURCE_ROOT to that "
-                "path (see docker-compose.yml example)."
+                "No source root available. Run `coderag projects focus <path>` "
+                "so the MCP server can resolve the active project, or set "
+                "SOURCE_ROOT to the analyzed workspace."
             ),
         )
     client = _get_lightrag_client()

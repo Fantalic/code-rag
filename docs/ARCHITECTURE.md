@@ -85,6 +85,17 @@ A standalone Go binary (`csharp_analyser`) driven by `coderag scan`:
     list + mtime, so the MCP container (which has no access to analyser files) can
     evaluate `dead_code`.
 
+### Why public methods are never flagged as dead code
+
+`FindExportedSymbols` (`coderag/cli/analysers/csharp/index.go`) collects every
+class name and method name for a file into its `# EXPORTS:` list. The `dead_code`
+tool treats any symbol in EXPORTS as externally reachable, so public methods are
+never reported as `not_exported` even when nothing in the graph references them.
+This is intentional — a public member may be called by code outside the scanned
+workspace, and false cleanup suggestions are worse than missed ones. Properties
+are not included in `FindExportedSymbols`, which is why `Order.Customer`,
+`Order.Id` and `Order.Total` are reported as `not_exported` on the TestApp fixture.
+
 ## 6. The knowledge graph
 
 LightRAG stores two views of the same data:

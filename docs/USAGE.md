@@ -12,6 +12,7 @@
 | [`coderag start [dir]`](#coderag-start) | Start Docker + file watcher (foreground) |
 | [`coderag scan [dir]`](#coderag-scan) | One-time re-index of a supported project (.sln, build.zig, or Python) |
 | [`coderag mcp [dir]`](#coderag-mcp) | Start the MCP stdio↔SSE bridge for AI agents |
+| [`coderag projects focus <path-or-id>`](#coderag-projects-focus) | Switch the graph workspace and `get_source` source root to another project |
 | [`coderag graph files/deps/cycles`](#coderag-graph) | File-level derived views of the graph |
 | [`coderag query "<text>"`](#coderag-query) | Natural-language question (LLM) |
 | [`coderag watch [dir]`](#coderag-watch) | File watcher only (no Docker orchestration) |
@@ -27,6 +28,9 @@ Global flags (apply to every command):
 | `--version` | Print the build version |
 | `--agent-help` | Print a compact CLI guide for AI agents (commands, MCP tools, docs) and exit |
 
+`start`, `scan`, `mcp`, and `projects focus` accept `-w, --workspace <name>`.
+`watch` accepts only `--workspace <name>` because `-w` means `--workers` there.
+
 If `<dir>` is omitted, the current directory is used. All paths are resolved to
 absolute paths before use.
 
@@ -36,6 +40,7 @@ absolute paths before use.
 
 ```bash
 coderag start ./myproject
+coderag start ./myproject -w api
 ```
 
 1. Ensures Docker services are healthy for the project (starts them if not; the
@@ -44,20 +49,25 @@ coderag start ./myproject
 3. Starts a live watcher in the foreground.
 4. On `Ctrl+C`: stops the watcher; **Docker keeps running**.
 
-The workspace name is the directory's base name (spaces → underscores). It must
-match between runs — `coderag` auto-restarts the stack if the container is on a
-different workspace.
+The workspace name is the directory's base name (spaces/tabs → underscores). If
+LightRAG is up the CLI hot-swaps via `POST /workspace` without restarting containers
+and starts them only if down.
 
 ## 3. coderag scan
 
 ```bash
 coderag scan ./myproject          # index (creates/updates/deletes what changed)
 coderag scan ./myproject --clean  # wipe graph + analyser output, then index
+coderag scan ./myproject -w api   # index with explicit workspace name
 ```
 
 `--clean` / `-c` clears the project's analyser output and calls LightRAG's
 `DELETE /documents` before scanning. Use it when entities look stale or you changed
 the analyser.
+
+`-w, --workspace` overrides the basename-derived name; if another registered project
+already uses that basename the command is rejected until a unique explicit workspace
+is chosen; the explicit override is persisted in the host project registry.
 
 What a scan does:
 
@@ -75,13 +85,17 @@ What a scan does:
 
 ```bash
 coderag mcp ./myproject
+coderag mcp ./myproject -w api
 ```
 
 The connection point for MCP agents:
 
-1. Ensure MCP SSE is healthy at `:9622` (start Docker if needed, wait ≤ 60 s).
+1. Launch/reuse the host-side Python MCP on `:9622` (`python -m coderag_mcp.sse_server`); the container MCP service is disabled.
 2. Start the file watcher in the background (so the graph stays live).
 3. Bridge stdin/stdout (JSON-RPC) ↔ SSE. Blocking; agents control its lifecycle.
+
+`get_source` resolves relative `file_path` values from the focused project's root,
+which follows `coderag projects focus` without restarting MCP.
 
 Run it in the foreground of the session your agent launches — opencode, Claude
 Desktop, Cursor, etc. run this exact command for you. See [MCP_CLIENTS.md](MCP_CLIENTS.md).
@@ -132,12 +146,14 @@ coderag watch ./myproject                    # watcher only (no Docker orchestra
 coderag watch --debounce 1.0 ./myproject     # 1 s debounce (default 0.5)
 coderag watch --workers 8 ./myproject        # 8 workers (default 4)
 coderag watch --url http://other:9621 ./x    # different LightRAG instance
+coderag watch --workspace api ./myproject    # watcher with explicit workspace
 ```
 
 | Flag | Default | Env | Meaning |
 |------|---------|-----|---------|
 | `-d, --debounce` | `0.5` | `DEBOUNCE_SECONDS` | seconds to wait after a file event |
 | `-w, --workers` | `4` | `WATCHER_WORKERS` | worker pool size |
+| `--workspace <name>` | — | — | override workspace name (long-only; `-w` is `--workers`) |
 | `-u, --url` | `http://localhost:9621` | `LIGHTRAG_URL` | LightRAG API base URL |
 
 Use `watch` when you manage Docker yourself and just want the watcher.
@@ -173,7 +189,25 @@ The graph data in the `rag_data` volume is preserved.
 
 ---
 
-## 11. Day-to-day workflow
+## 11. coderag projects focus
+
+```bash
+coderag projects focus <path-or-id>
+coderag projects focus --workspace api <path-or-id>
+coderag projects focus --url http://localhost:9621 <path-or-id>
+```
+
+Switches the active graph workspace and the `get_source` source root to another
+project. Resolves the registry entry by path or ID (creating a minimal entry for a
+new path), switches the active graph via `POST /workspace`, switches `get_source`
+by updating registry focus, hot-swaps without container restart, enforces the
+basename collision guard, and persists only explicit workspace overrides.
+`--url` / `-u` points at the LightRAG API used for the graph switch and project
+mirror; it defaults to `http://localhost:9621` and also reads `LIGHTRAG_URL`.
+
+---
+
+## 12. Day-to-day workflow
 
 **Setup once:**
 
@@ -203,7 +237,7 @@ coderag scan ./MySolution --clean        # reconcile the graph after big refacto
 
 ---
 
-## 12. Direct HTTP API
+## 13. Direct HTTP API
 
 MCP tools are wrappers over the REST API on `:9621` — scripts can call it directly:
 
@@ -221,7 +255,7 @@ Example:
 curl "http://localhost:9621/graph/entity/exists?name=TestApp.OrderService"
 ```
 
-## 13. Exit codes & logging
+## 14. Exit codes & logging
 
 - Most commands exit non-zero with an explanatory message on failure (e.g. missing
   directory, no `.sln`, LightRAG start timeout after 120 s).
