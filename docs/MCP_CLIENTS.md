@@ -42,9 +42,11 @@ the same time without swapping each other's graph.
   not opened by `coderag mcp <dir>`.
 - No focus file is written by any MCP tool.
 
-For a browser UI pinned to one workspace, run
-`coderag ui serve <workspace>` (default `http://127.0.0.1:9624`). The UI has no
-workspace selector and rejects `?workspace=` overrides.
+For a browser UI pinned to one workspace, run `coderag ui` from that project
+directory (it resolves the workspace from the registry and opens the browser), or
+`coderag ui serve <workspace>` for an explicit workspace without browser launch
+(default `http://127.0.0.1:9624`). The UI has no workspace selector and rejects
+`?workspace=` overrides.
 
 ---
 

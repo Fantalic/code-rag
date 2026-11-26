@@ -44,6 +44,7 @@ QUERY / EXPLORE FROM THE CLI:
   coderag query "<text>"            LLM answer (needs Ollama)
   coderag status                    service + workspace health
   coderag proxy                     workspace-owning LightRAG proxy (:9623)
+  coderag ui                        UI for cwd + open browser (:9624)
   coderag ui serve <workspace>      browser UI pinned to one workspace (:9624)
 
 MCP TOOLS (preferred for agents): get_nodes, node_details, file_dependencies,
@@ -108,8 +109,13 @@ func main() {
 				},
 			},
 			{
-				Name:  "ui",
-				Usage: "Serve a workspace-scoped web UI",
+				Name:   "ui",
+				Usage:  "Serve the current directory's workspace UI and open it in a browser",
+				Action: uiCmd,
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "host", Value: "127.0.0.1", Usage: "UI listen host"},
+					&cli.IntFlag{Name: "port", Value: 9624, Usage: "UI listen port"},
+				},
 				Subcommands: []*cli.Command{
 					{
 						Name:   "serve",

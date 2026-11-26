@@ -3,11 +3,17 @@ package main
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
+	"github.com/coderag/proc"
+	"github.com/coderag/registry"
 	"github.com/urfave/cli/v2"
 )
 
@@ -65,8 +71,33 @@ func uiProxyURL() string {
 	return "http://127.0.0.1:9623"
 }
 
-// uiServeCmd serves a read-only UI pinned to a single workspace. Every graph
-// request carries the fixed workspace header through the workspace proxy.
+// uiWorkspaceForDir resolves the same workspace that coderag mcp would use for
+// this directory, without writing focus or swapping the LightRAG workspace.
+func uiWorkspaceForDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	reg := registry.New(registry.DefaultPath())
+	if p, ok := reg.FindByPath(abs); ok {
+		if ws := reg.EffectiveWorkspace(p); ws != "" {
+			return ws
+		}
+	}
+	return registry.WorkspaceFromPath(abs)
+}
+
+// uiCmd is the default coderag ui action. It serves the current directory's
+// workspace and opens it in the default browser.
+func uiCmd(c *cli.Context) error {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("resolve working directory: %w", err)
+	}
+	return serveUI(uiWorkspaceForDir(cwd), c.String("host"), c.Int("port"), true)
+}
+
+// uiServeCmd serves a read-only UI pinned to an explicitly named workspace.
 func uiServeCmd(c *cli.Context) error {
 	// urfave/cli stops parsing flags at the first positional argument, so
 	// read --host/--port from the raw argv before resolving the workspace.
@@ -105,9 +136,40 @@ func uiServeCmd(c *cli.Context) error {
 	if workspace == "" {
 		return fmt.Errorf("usage: coderag ui serve <workspace>")
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-	proxyURL := uiProxyURL()
+	return serveUI(workspace, host, port, false)
+}
 
+// serveUI binds first so the browser always gets a listening URL.
+func serveUI(workspace, host string, port int, withBrowser bool) error {
+	if strings.TrimSpace(workspace) == "" {
+		return fmt.Errorf("workspace cannot be empty")
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if port <= 0 {
+		port = 9624
+	}
+	addr := fmt.Sprintf("%s:%d", host, port)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", addr, err)
+	}
+	browserHost := host
+	if host == "0.0.0.0" || host == "::" {
+		browserHost = "127.0.0.1"
+	}
+	url := fmt.Sprintf("http://%s:%d", browserHost, port)
+	fmt.Printf("codeRAG UI for workspace %q: %s\n", workspace, url)
+	if withBrowser {
+		openInBrowser(url)
+	}
+	return http.Serve(listener, uiHandler(workspace))
+}
+
+// uiHandler pins every graph request to the workspace chosen at startup.
+func uiHandler(workspace string) http.Handler {
+	proxyURL := uiProxyURL()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -149,7 +211,30 @@ func uiServeCmd(c *cli.Context) error {
 		w.WriteHeader(resp.StatusCode)
 		io.Copy(w, resp.Body)
 	})
+	return mux
+}
 
-	fmt.Printf("codeRAG UI for workspace %q: http://%s\n", workspace, addr)
-	return http.ListenAndServe(addr, mux)
+// openInBrowser launches the system browser. CODERAG_BROWSER overrides the
+// command, which is useful for launchers that need a custom handler.
+func openInBrowser(url string) {
+	custom := strings.Fields(strings.TrimSpace(os.Getenv("CODERAG_BROWSER")))
+	var cmd *exec.Cmd
+	if len(custom) > 0 {
+		cmd = exec.Command(custom[0], append(custom[1:], url)...)
+	} else {
+		switch runtime.GOOS {
+		case "windows":
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		case "darwin":
+			cmd = exec.Command("open", url)
+		default:
+			cmd = exec.Command("xdg-open", url)
+		}
+	}
+	proc.HideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "could not open browser: %v\n", err)
+		return
+	}
+	go cmd.Wait()
 }

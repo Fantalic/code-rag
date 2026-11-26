@@ -13,8 +13,9 @@
 | [`coderag logs start`](#coderag-logs) | Stream the background start log |
 | [`coderag scan [dir]`](#coderag-scan) | One-time re-index of a supported project (.sln, build.zig, or Python) |
 | [`coderag mcp [dir]`](#coderag-mcp) | Start the MCP stdio↔SSE bridge for AI agents |
-| [`coderag proxy`](#coderag-proxy-and-ui-serve) | Workspace-owning proxy for LightRAG |
-| [`coderag ui serve <workspace>`](#coderag-proxy-and-ui-serve) | Serve a browser UI pinned to one workspace |
+| [`coderag proxy`](#coderag-proxy-and-ui) | Workspace-owning proxy for LightRAG |
+| [`coderag ui`](#coderag-proxy-and-ui) | Serve the current directory's workspace UI and open it in a browser |
+| [`coderag ui serve <workspace>`](#coderag-proxy-and-ui) | Serve a browser UI pinned to one workspace (no browser launch) |
 | [`coderag graph files/deps/cycles`](#coderag-graph) | File-level derived views of the graph |
 | [`coderag query "<text>"`](#coderag-query) | Natural-language question (LLM) |
 | [`coderag watch [dir]`](#coderag-watch) | File watcher only (no Docker orchestration) |
@@ -32,7 +33,7 @@ Global flags (apply to every command):
 
 `start`, `scan`, and `mcp` accept `-w, --workspace <name>`. `watch` accepts only
 `--workspace <name>` because `-w` means `--workers` there. Workspace selection is
-per session in MCP and per process in `coderag ui serve`; there is no global focus.
+per session in MCP and per process in `coderag ui`; there is no global focus.
 
 `coderag start` reads `~/.coderag/config.json` (override with `CODERAG_CONFIG_FILE`):
 
@@ -217,11 +218,13 @@ The graph data in the `rag_data` volume is preserved.
 
 ---
 
-## 11. coderag proxy and ui serve
+## 11. coderag proxy and ui
 
 ```bash
 coderag proxy --port 9623 --lightrag-url http://127.0.0.1:9621
-coderag ui serve code-lightrag --port 9624
+coderag ui                       # workspace from the current directory + browser
+coderag ui --port 9625           # same, on another port
+coderag ui serve code-lightrag   # explicit workspace, no browser launch
 ```
 
 `coderag proxy` owns the LightRAG workspace swap. It serialises requests and applies
@@ -229,10 +232,13 @@ the caller's `X-Coderag-Workspace` header before forwarding to LightRAG, so two
 sessions never overwrite each other's workspace. `CODERAG_PROXY_URL` points clients
 at a non-default proxy address (default `http://127.0.0.1:9623`).
 
-`coderag ui serve <workspace>` starts a small read-only browser UI on
-`http://127.0.0.1:9624` by default. The UI is bound to the workspace given on the
-command line: it sends that header on every graph request and rejects
-`?workspace=` overrides. Use `--host` / `--port` to change the bind address.
+`coderag ui` resolves the workspace for the current directory from the host registry,
+starts a small read-only browser UI on `http://127.0.0.1:9624` by default, and opens
+that URL in the default browser. `coderag ui serve <workspace>` is the explicit form:
+it pins the UI to the workspace named on the command line and does not open a browser.
+Both forms send a fixed workspace header on every graph request and reject
+`?workspace=` overrides. Use `--host` / `--port` to change the bind address; set
+`CODERAG_BROWSER` to override the browser launch command.
 
 ---
 
