@@ -87,9 +87,11 @@ From **any folder** containing (or below) a C# solution, Zig project, or Python 
 
 ```bash
 coderag start .    # spin up services + live watcher
+coderag logs start  # follow the background start log
 coderag scan .     # index the .sln, build.zig, or .py project found here
 coderag webui      # open graph explorer
-coderag mcp .      # bridge for your AI agent
+coderag ui serve myproject  # browser UI pinned to one workspace
+coderag mcp .      # bridge for your AI agent (session workspace)
 coderag query "How does checkout work?"
 ```
 

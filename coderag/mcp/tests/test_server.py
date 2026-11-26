@@ -3,6 +3,7 @@ Unit tests for MCP server functionality.
 """
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,15 @@ from coderag_mcp.client import (
     LightRAGConnectionError,
     LightRAGError,
     LightRAGValidationError,
+)
+
+CTX = SimpleNamespace(
+    request_context=SimpleNamespace(
+        request=SimpleNamespace(
+            headers={},
+            query_params={"session_id": "test-session"},
+        )
+    )
 )
 
 
@@ -129,7 +139,7 @@ class TestQueryCodebaseTool:
 
         sig = inspect.signature(server_module.query_data)
         assert "mode" not in sig.parameters
-        assert list(sig.parameters) == ["query", "page", "per_page"]
+        assert list(sig.parameters) == ["ctx", "query", "page", "per_page"]
 
     def test_tool_docstring_documents_vector_search(self):
         tools_list = None
@@ -153,7 +163,7 @@ class TestQueryCodebaseTool:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data("how does auth work")
+            result = await server_module.query_data(CTX, "how does auth work")
         mock_client.query_data.assert_awaited_once_with("how does auth work")
         assert result["status"] == "success"
 
@@ -292,7 +302,7 @@ class TestPaginationDeadCode:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.find_dead_code()
+            result = await server_module.find_dead_code(CTX)
         assert len(result["entities"]) == 100
         assert result["total"] == 250
         assert result["pagination"]["page"] == 1
@@ -337,7 +347,7 @@ class TestPaginationDeadCode:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.find_dead_code(page=3)
+            result = await server_module.find_dead_code(CTX, page=3)
         assert len(result["entities"]) == 50
         assert result["total"] == 250
         assert result["pagination"]["page"] == 3
@@ -353,7 +363,7 @@ class TestPaginationDeadCode:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.find_dead_code(page=0)
+            result = await server_module.find_dead_code(CTX, page=0)
         assert result.get("isError") is True
 
     @pytest.mark.asyncio
@@ -365,7 +375,7 @@ class TestPaginationDeadCode:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.find_dead_code(per_page=5000)
+            result = await server_module.find_dead_code(CTX, per_page=5000)
         assert result.get("isError") is True
 
 
@@ -379,7 +389,7 @@ class TestPaginationWhatChanged:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.what_changed()
+            result = await server_module.what_changed(CTX)
         assert result["pagination"]["page"] == 1
         assert result["pagination"]["per_page"] == 100
         assert result["pagination"]["total"] == 0
@@ -407,7 +417,7 @@ class TestPaginationWhatChanged:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.what_changed()
+            result = await server_module.what_changed(CTX)
         assert len(result["changes"]) == 100
         assert result["total"] == 150
         assert result["pagination"]["total"] == 150
@@ -437,7 +447,7 @@ class TestPaginationWhatChanged:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.what_changed(page=2)
+            result = await server_module.what_changed(CTX, page=2)
         assert len(result["changes"]) == 50
         assert result["total"] == 150
         assert result["pagination"]["has_more"] is False
@@ -450,7 +460,7 @@ class TestPaginationWhatChanged:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.what_changed(page=0)
+            result = await server_module.what_changed(CTX, page=0)
         assert result.get("isError") is True
 
 
@@ -469,7 +479,7 @@ class TestPaginationCycles:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.file_dependency_cycles()
+            result = await server_module.file_dependency_cycles(CTX)
         assert len(result["cycles"]) == 100
         assert result["count"] == 120
         assert result["pagination"]["total"] == 120
@@ -488,7 +498,7 @@ class TestPaginationCycles:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.file_dependency_cycles(page=2)
+            result = await server_module.file_dependency_cycles(CTX, page=2)
         assert len(result["cycles"]) == 20
         assert result["count"] == 120
         assert result["pagination"]["has_more"] is False
@@ -505,7 +515,7 @@ class TestPaginationCycles:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.file_dependency_cycles(per_page=5000)
+            result = await server_module.file_dependency_cycles(CTX, per_page=5000)
         assert result.get("isError") is True
 
 
@@ -530,7 +540,7 @@ class TestPaginationFileDependencies:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_file_dependencies("test.cs")
+            result = await server_module.get_file_dependencies(CTX, "test.cs")
         assert len(result["entities"]) == 100
         assert result["pagination"]["total"] == 130
         assert result["pagination"]["has_more"] is True
@@ -558,7 +568,7 @@ class TestPaginationFileDependencies:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_file_dependencies("test.cs", page=2)
+            result = await server_module.get_file_dependencies(CTX, "test.cs", page=2)
         assert len(result["entities"]) == 30
         assert result["pagination"]["page"] == 2
         assert result["pagination"]["has_more"] is False
@@ -579,7 +589,7 @@ class TestPaginationFileDependencies:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_file_dependencies("missing.cs")
+            result = await server_module.get_file_dependencies(CTX, "missing.cs")
         assert result["not_found"] is True
         assert result["file_path"] == "missing.cs"
 
@@ -594,7 +604,7 @@ class TestPaginationFileDependencies:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_file_dependencies("test.cs", page=0)
+            result = await server_module.get_file_dependencies(CTX, "test.cs", page=0)
         assert result.get("isError") is True
 
 
@@ -638,7 +648,7 @@ class TestPaginationGetNodes:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_nodes()
+            result = await server_module.get_nodes(CTX, )
         assert len(result["entities"]) == 100
         assert result["total"] == 250
         assert result["pagination"]["page"] == 1
@@ -679,7 +689,7 @@ class TestPaginationGetNodes:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_nodes(page=2, per_page=50)
+            result = await server_module.get_nodes(CTX, page=2, per_page=50)
         assert result["pagination"]["page"] == 2
         assert result["pagination"]["per_page"] == 50
         mock_client.get_nodes.assert_awaited_once()
@@ -719,7 +729,7 @@ class TestPaginationGetNodes:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_nodes(limit=25, offset=50)
+            result = await server_module.get_nodes(CTX, limit=25, offset=50)
         assert result["pagination"]["per_page"] == 25
         assert result["pagination"]["page"] == 3
         mock_client.get_nodes.assert_awaited_once()
@@ -743,7 +753,7 @@ class TestPaginationGetNodes:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_nodes(page=0)
+            result = await server_module.get_nodes(CTX, page=0)
         assert result.get("isError") is True
 
     @pytest.mark.asyncio
@@ -762,7 +772,7 @@ class TestPaginationGetNodes:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_nodes(per_page=5000)
+            result = await server_module.get_nodes(CTX, per_page=5000)
         assert result.get("isError") is True
 
 
@@ -802,7 +812,7 @@ class TestPaginationCodebaseOverview:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_knowledge_graph(view="graph")
+            result = await server_module.get_knowledge_graph(CTX, view="graph")
         assert "pagination" in result
         assert result["pagination"]["page"] == 1
         assert result["pagination"]["per_page"] == 100
@@ -853,7 +863,7 @@ class TestPaginationCodebaseOverview:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_knowledge_graph(view="summary")
+            result = await server_module.get_knowledge_graph(CTX, view="summary")
         assert "pagination" in result
         assert result["pagination"]["page"] == 1
         assert result["pagination"]["per_page"] == 100
@@ -894,7 +904,7 @@ class TestPaginationCodebaseOverview:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_knowledge_graph(
+            result = await server_module.get_knowledge_graph(CTX, 
                 view="graph", limit=25, offset=50
             )
         assert result["pagination"]["per_page"] == 25
@@ -910,7 +920,7 @@ class TestPaginationCodebaseOverview:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_knowledge_graph(view="summary", page=0)
+            result = await server_module.get_knowledge_graph(CTX, view="summary", page=0)
         assert result.get("isError") is True
 
     @pytest.mark.asyncio
@@ -919,7 +929,7 @@ class TestPaginationCodebaseOverview:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_knowledge_graph(
+            result = await server_module.get_knowledge_graph(CTX, 
                 view="summary", per_page=5000
             )
         assert result.get("isError") is True
@@ -944,7 +954,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(entity_name="TestClass")
+            result = await server_module.get_node_details(CTX, entity_name="TestClass")
         assert len(result["relations"]) == 100
         assert len(result["incoming_relations"]) == 100
         assert len(result["outgoing_relations"]) == 100
@@ -971,7 +981,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", page=2, per_page=50
             )
         assert len(result["relations"]) == 50
@@ -1005,7 +1015,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", view="neighbors"
             )
         assert len(result["neighbors"]) == 100
@@ -1040,7 +1050,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", view="neighbors", page=2
             )
         call_kwargs = mock_client.get_node_details.call_args.kwargs
@@ -1071,7 +1081,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", limit=25
             )
         assert len(result["relations"]) == 25
@@ -1086,7 +1096,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", page=0
             )
         assert result.get("isError") is True
@@ -1097,7 +1107,7 @@ class TestPaginationNodeDetails:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.get_node_details(
+            result = await server_module.get_node_details(CTX, 
                 entity_name="TestClass", per_page=5000
             )
         assert result.get("isError") is True
@@ -1131,7 +1141,7 @@ class TestPaginationQueryCodebase:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data("how does auth work")
+            result = await server_module.query_data(CTX, "how does auth work")
         assert len(result["data"]["entities"]) == 100
         assert len(result["data"]["relationships"]) == 100
         assert len(result["data"]["chunks"]) == 100
@@ -1167,7 +1177,7 @@ class TestPaginationQueryCodebase:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data(
+            result = await server_module.query_data(CTX, 
                 "how does auth work", page=3, per_page=50
             )
         assert len(result["data"]["entities"]) == 50
@@ -1197,7 +1207,7 @@ class TestPaginationQueryCodebase:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data("prose search")
+            result = await server_module.query_data(CTX, "prose search")
         assert len(result["data"]["chunks"]) == 50
         assert result["pagination"]["total"] == 0
         assert "entities" not in result["data"] or result["data"]["entities"] == []
@@ -1221,7 +1231,7 @@ class TestPaginationQueryCodebase:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data("search", page=0)
+            result = await server_module.query_data(CTX, "search", page=0)
         assert result.get("isError") is True
 
     @pytest.mark.asyncio
@@ -1239,5 +1249,5 @@ class TestPaginationQueryCodebase:
         with patch.object(
             server_module, "_get_lightrag_client", return_value=mock_client
         ):
-            result = await server_module.query_data("search", per_page=5000)
+            result = await server_module.query_data(CTX, "search", per_page=5000)
         assert result.get("isError") is True

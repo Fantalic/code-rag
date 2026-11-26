@@ -21,7 +21,9 @@ import (
 	"github.com/briandowns/spinner"
 	"github.com/coderag/crud"
 	"github.com/coderag/graph"
+	"github.com/coderag/proc"
 	"github.com/coderag/registry"
+	"github.com/coderag/settings"
 	"github.com/coderag/status"
 	"github.com/coderag/watcher"
 	"github.com/urfave/cli/v2"
@@ -41,12 +43,15 @@ QUERY / EXPLORE FROM THE CLI:
   coderag graph files|deps|cycles    derived file-level graph views
   coderag query "<text>"            LLM answer (needs Ollama)
   coderag status                    service + workspace health
-  coderag projects list|focus|forget  host project registry
+  coderag proxy                     workspace-owning LightRAG proxy (:9623)
+  coderag ui serve <workspace>      browser UI pinned to one workspace (:9624)
 
 MCP TOOLS (preferred for agents): get_nodes, node_details, file_dependencies,
 dead_code, detect_circular_dependencies, codebase_overview, get_source,
 query_codebase, index_coverage, what_changed. All list tools accept
 page/per_page (default 100). Each tool description refers back here.
+Workspaces are per MCP session: call set_workspace(workspace) to switch this
+session, or init_workspace(workspace, path) to register a source root.
 
 HELP: coderag --help ; coderag help <command>
 DOCS: docs/USAGE.md (CLI), docs/SUPPORTED_FILES.md (languages), docs/INSTALL.md (setup).`
@@ -86,6 +91,45 @@ func main() {
 						Aliases: []string{"w"},
 						Usage:   "Workspace name (default: project folder basename)",
 					},
+					&cli.BoolFlag{
+						Name:   "foreground",
+						Hidden: true,
+						Usage:  "Run in foreground (used by detached start)",
+					},
+				},
+			},
+			{
+				Name:   "logs",
+				Usage:  "Stream logs from background processes",
+				Action: logsCmd,
+				Args:   true,
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "no-follow", Usage: "Print current contents and exit"},
+				},
+			},
+			{
+				Name:  "ui",
+				Usage: "Serve a workspace-scoped web UI",
+				Subcommands: []*cli.Command{
+					{
+						Name:   "serve",
+						Usage:  "Serve a UI bound to one workspace",
+						Action: uiServeCmd,
+						Args:   true,
+						Flags: []cli.Flag{
+							&cli.StringFlag{Name: "host", Value: "127.0.0.1", Usage: "UI listen host"},
+							&cli.IntFlag{Name: "port", Value: 9624, Usage: "UI listen port"},
+						},
+					},
+				},
+			},
+			{
+				Name:   "proxy",
+				Usage:  "Run the workspace-owning LightRAG proxy",
+				Action: proxyCmd,
+				Flags: []cli.Flag{
+					&cli.IntFlag{Name: "port", Value: 9623, Usage: "Proxy listen port"},
+					&cli.StringFlag{Name: "lightrag-url", Usage: "LightRAG base URL (default LIGHTRAG_URL or http://127.0.0.1:9621)"},
 				},
 			},
 			{
@@ -200,32 +244,12 @@ func main() {
 			},
 			{
 				Name:  "projects",
-				Usage: "Manage the host-CLI project registry (list, focus, forget)",
+				Usage: "Manage the host-CLI project registry (list, forget)",
 				Subcommands: []*cli.Command{
 					{
 						Name:   "list",
 						Usage:  "List every project the CLI has ever scanned or watched",
 						Action: projectsListCmd,
-					},
-					{
-						Name:   "focus",
-						Usage:  "Set the focused project (path or id)",
-						Action: projectsFocusCmd,
-						Args:   true,
-						Flags: []cli.Flag{
-							&cli.StringFlag{
-								Name:    "url",
-								Aliases: []string{"u"},
-								Usage:   "LightRAG API URL",
-								EnvVars: []string{"LIGHTRAG_URL"},
-								Value:   "http://localhost:9621",
-							},
-							&cli.StringFlag{
-								Name:    "workspace",
-								Aliases: []string{"w"},
-								Usage:   "Workspace name (default: project folder basename)",
-							},
-						},
 					},
 					{
 						Name:   "forget",
@@ -243,12 +267,12 @@ func main() {
 }
 
 func ensureMCP(ctx context.Context, workspace string) error {
-	// Source-root switching is handled by the host MCP reading the focused project
-	// from the host registry; the CLI does not pass workspace to the host MCP.
+	// The host MCP is shared. Session workspaces travel in the SSE request header,
+	// so this launcher only needs to know that a server is listening.
 	_ = workspace
 
 	// Fast path: if localhost:9622/health returns status < 400, MCP is already healthy.
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost:9622/health", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:9622/health", nil)
 	if err != nil {
 		return err
 	}
@@ -265,8 +289,7 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	}
 
 	// MCP not reachable — launch the host-side Python MCP server detached.
-	// The host MCP reads the focused project from the host registry for get_source
-	// and contacts LightRAG over HTTP at localhost:9621.
+	// It serves all sessions and contacts LightRAG over HTTP at localhost:9621.
 	interp := os.Getenv("PYTHON_PATH")
 	if interp == "" {
 		interp = "python"
@@ -282,6 +305,7 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	if runtime.GOOS == "windows" {
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008} // DETACHED_PROCESS
 	}
+	proc.HideWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch host MCP: %w", err)
 	}
@@ -304,9 +328,9 @@ func ensureMCP(ctx context.Context, workspace string) error {
 			if !quietMode {
 				s.Stop()
 			}
-			return fmt.Errorf("timeout waiting for host MCP at http://localhost:9622/health")
+			return fmt.Errorf("timeout waiting for host MCP at http://127.0.0.1:9622/health")
 		case <-ticker.C:
-			req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost:9622/health", nil)
+			req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:9622/health", nil)
 			resp, err := http.DefaultClient.Do(req)
 			if err == nil {
 				resp.Body.Close()
@@ -351,18 +375,8 @@ func lightRAGWorkspace(ctx context.Context) (string, bool) {
 func ensureLightRAG(ctx context.Context, workspace string) error {
 	active, healthy := lightRAGWorkspace(ctx)
 	if healthy {
-		if workspace == "" || active == workspace {
-			if !quietMode {
-				log.Printf("LightRAG is healthy (workspace: '%s')", active)
-			}
-			return nil
-		}
-		// Hot-swap the graph workspace in-process; no container restart needed.
 		if !quietMode {
-			log.Printf("Switching LightRAG workspace '%s' -> '%s' (no restart)", active, workspace)
-		}
-		if err := crud.NewConfig().SetWorkspace(workspace); err != nil {
-			return fmt.Errorf("switch workspace: %w", err)
+			log.Printf("LightRAG is healthy (workspace: '%s')", active)
 		}
 		return nil
 	}
@@ -566,54 +580,97 @@ func inputDirOrDefault(c *cli.Context) string {
 	return inputDir
 }
 
+// startDetached spawns a detached child process to run the foreground
+// `start` command, writing its output to the background log and writing
+// the child PID to the PID file.
+func startDetached(inputDir, workspace string) error {
+	if err := settings.EnsureRuntimeDirs(); err != nil {
+		return fmt.Errorf("ensure runtime dirs: %w", err)
+	}
+
+	absDir, err := filepath.Abs(inputDir)
+	if err != nil {
+		return fmt.Errorf("resolve absolute path: %w", err)
+	}
+
+	logFile, err := os.OpenFile(settings.PathStartLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("open start log: %w", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		logFile.Close()
+		return fmt.Errorf("find executable: %w", err)
+	}
+
+	// Flags must precede the positional directory so urfave/cli parses --foreground.
+	args := []string{"start", "--foreground", absDir}
+	if workspace != "" {
+		args = append(args, "--workspace", workspace)
+	}
+
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = absDir
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	configureDetach(cmd)
+
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		return fmt.Errorf("start detached process: %w", err)
+	}
+
+	// Write PID file in the parent; child keeps the log open.
+	if err := os.WriteFile(settings.PathStartPID(), []byte(strconv.Itoa(cmd.Process.Pid)), 0644); err != nil {
+		logFile.Close()
+		return fmt.Errorf("write PID file: %w", err)
+	}
+
+	if !quietMode {
+		log.Printf("started in background (PID %d); follow with coderag logs start", cmd.Process.Pid)
+	}
+	return nil
+}
+
 func startCmd(c *cli.Context) error {
+	cfg, err := settings.Load()
+	if err != nil {
+		return fmt.Errorf("load settings: %w", err)
+	}
+
 	inputDir := inputDirOrDefault(c)
 	if _, err := os.Stat(inputDir); err != nil {
 		return fmt.Errorf("directory not found: %s", inputDir)
 	}
 
-	ws, err := resolveWorkspace(c, inputDir)
-	if err != nil {
-		return err
+	// Background mode: detach a child process and return immediately.
+	if cfg.Start.Background && !c.Bool("foreground") {
+		return startDetached(inputDir, c.String("workspace"))
+	}
+
+	// `start` only brings up shared services. Projects are selected per session.
+	ws := c.String("workspace")
+	if ws == "" {
+		ws = "coderag"
 	}
 	ctx := context.Background()
 	if err := ensureLightRAG(ctx, ws); err != nil {
 		return fmt.Errorf("failed to start LightRAG: %w", err)
 	}
-
-	client := crud.NewConfig()
-	if !quietMode {
-		log.Printf("Setting workspace to '%s' for project %s", ws, inputDir)
+	if err := ensureProxy(ctx); err != nil {
+		return fmt.Errorf("failed to start workspace proxy: %w", err)
 	}
-	if err := client.SetWorkspace(ws); err != nil {
-		log.Printf("Warning: failed to set workspace: %v (continuing with default)", err)
-	}
-
-	// Status reporter for the whole watch session (WebUI Scan tab live view)
-	rep := status.New(client.BaseURL)
-	defer rep.Close()
-	restoreRep := status.SetDefault(rep)
-	defer restoreRep()
-	rep.Stage("watch", "watch session started: %s", inputDir)
-
-	cfg := &watcher.Config{
-		InputDir:       inputDir,
-		DebounceSecs:   0.5,
-		MaxWorkers:     4,
-		UseGit:         true,
-		LightRAGConfig: crud.NewConfig(),
-	}
-
-	w, err := watcher.NewWatcher(cfg)
-	if err != nil {
-		return fmt.Errorf("create watcher: %w", err)
-	}
-	if err := w.Start(); err != nil {
-		return fmt.Errorf("start watcher: %w", err)
+	if cfg.Start.MCP {
+		if err := ensureMCP(ctx, ws); err != nil {
+			return fmt.Errorf("failed to start MCP: %w", err)
+		}
 	}
 
 	if !quietMode {
-		log.Printf("Watching %s (press Ctrl+C to stop)", inputDir)
+		log.Printf("Services ready (bootstrap workspace: '%s')", ws)
+		log.Printf("Workspace proxy: http://%s", proxyAddr)
 		log.Printf("WebUI: http://localhost:9621")
 	}
 
@@ -623,8 +680,6 @@ func startCmd(c *cli.Context) error {
 	if !quietMode {
 		log.Print("Shutting down...")
 	}
-
-	w.Stop()
 	return nil
 }
 
@@ -649,7 +704,9 @@ func openBrowser(url string) error {
 	case "darwin":
 		return exec.Command("open", url).Start()
 	case "windows":
-		return exec.Command("cmd", "/c", "start", url).Start()
+		cmd := exec.Command("cmd", "/c", "start", url)
+		proc.HideWindow(cmd)
+		return cmd.Start()
 	default:
 		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}
@@ -696,10 +753,8 @@ func watchCmd(c *cli.Context) error {
 	}
 	pushProjectStart(inputDir, wsName, "csharp", lightragURL)
 
-	// Best-effort graph workspace switch so the graph follows the focused project.
-	cc := crud.NewConfig()
-	cc.BaseURL = lightragURL
-	_ = cc.SetWorkspace(wsName)
+	// Scope watcher requests to this workspace without changing global state.
+	cfg.LightRAGConfig.Workspace = wsName
 
 	w, err := watcher.NewWatcher(cfg)
 	if err != nil {
@@ -754,7 +809,7 @@ func statusCmd(c *cli.Context) error {
 	}
 
 	mcpStatus := "not running"
-	mcpResp, err := http.Get("http://localhost:9622/health")
+	mcpResp, err := http.Get("http://127.0.0.1:9622/health")
 	if err == nil {
 		mcpResp.Body.Close()
 		if mcpResp.StatusCode < 400 {
@@ -825,9 +880,7 @@ func graphFlags() []cli.Flag {
 func loadFileGraph(c *cli.Context) (*graph.FileGraph, error) {
 	client := &crud.Config{BaseURL: c.String("url")}
 	if ws := c.String("workspace"); ws != "" {
-		if err := client.SetWorkspace(ws); err != nil {
-			return nil, fmt.Errorf("set workspace %q: %w", ws, err)
-		}
+		client.Workspace = ws
 	}
 	snap, err := client.GetGraphSnapshot()
 	if err != nil {
@@ -932,15 +985,10 @@ func mcpCmd(c *cli.Context) error {
 		return fmt.Errorf("failed to ensure MCP services: %w", err)
 	}
 
-	cc := crud.NewConfig()
-	if err := cc.SetWorkspace(ws); err != nil {
-		log.Printf("Warning: could not switch graph workspace to '%s': %v", ws, err)
-	}
-
 	go startWatchdogBackground(inputDir)
 
 	log.Print("Connecting to MCP SSE bridge...")
-	return runSSEBridge(ctx)
+	return runSSEBridge(ctx, ws)
 }
 
 func startWatchdogBackground(inputDir string) {
@@ -973,7 +1021,7 @@ func projectName(inputDir string) string {
 
 // resolveWorkspace determines the workspace name for a project directory.
 // It resolves explicit --workspace overrides, rejects workspace collisions,
-// persists explicit overrides, and focuses the resolved project.
+// and persists project metadata without changing any global focus.
 func resolveWorkspace(c *cli.Context, inputDir string) (string, error) {
 	abs, err := filepath.Abs(inputDir)
 	if err != nil {
@@ -1007,9 +1055,6 @@ func resolveWorkspace(c *cli.Context, inputDir string) (string, error) {
 		if err := reg.SetWorkspace(id, explicit); err != nil {
 			return "", fmt.Errorf("set workspace: %w", err)
 		}
-	}
-	if err := reg.SetFocused(id); err != nil {
-		return "", fmt.Errorf("set focus: %w", err)
 	}
 	return ws, nil
 }

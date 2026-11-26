@@ -47,11 +47,12 @@ func testCfg(handler http.HandlerFunc) *Config {
 func TestNewConfig(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		t.Setenv("LIGHTRAG_URL", "")
+		t.Setenv("CODERAG_PROXY_URL", "")
 		t.Setenv("LIGHTRAG_TIMEOUT", "")
 		t.Setenv("LIGHTRAG_API_KEY", "")
 		c := NewConfig()
-		if c.BaseURL != "http://localhost:9621" {
-			t.Fatalf("expected default localhost:9621, got %s", c.BaseURL)
+		if c.BaseURL != "http://127.0.0.1:9623" {
+			t.Fatalf("expected default 127.0.0.1:9623, got %s", c.BaseURL)
 		}
 		if c.Timeout != DefaultTimeout {
 			t.Fatalf("expected DefaultTimeout %v, got %v", DefaultTimeout, c.Timeout)
@@ -63,17 +64,27 @@ func TestNewConfig(t *testing.T) {
 
 	t.Run("env_override", func(t *testing.T) {
 		t.Setenv("LIGHTRAG_URL", "http://example.com:9999")
+		t.Setenv("CODERAG_PROXY_URL", "http://proxy.example:9623")
 		t.Setenv("LIGHTRAG_TIMEOUT", "10s")
 		t.Setenv("LIGHTRAG_API_KEY", "secret-key")
 		c := NewConfig()
-		if c.BaseURL != "http://example.com:9999" {
-			t.Fatalf("expected http://example.com:9999, got %s", c.BaseURL)
+		if c.BaseURL != "http://proxy.example:9623" {
+			t.Fatalf("expected http://proxy.example:9623, got %s", c.BaseURL)
 		}
 		if c.Timeout != 10*time.Second {
 			t.Fatalf("expected 10s, got %v", c.Timeout)
 		}
 		if c.APIKey != "secret-key" {
 			t.Fatalf("expected secret-key, got %s", c.APIKey)
+		}
+	})
+
+	t.Run("lightrag_url_when_no_proxy", func(t *testing.T) {
+		t.Setenv("CODERAG_PROXY_URL", "")
+		t.Setenv("LIGHTRAG_URL", "http://example.com:9999")
+		c := NewConfig()
+		if c.BaseURL != "http://example.com:9999" {
+			t.Fatalf("expected http://example.com:9999, got %s", c.BaseURL)
 		}
 	})
 

@@ -16,6 +16,7 @@ import (
 	"github.com/coderag/diff"
 	"github.com/coderag/filter"
 	"github.com/coderag/parser"
+	"github.com/coderag/proc"
 	"github.com/coderag/router"
 	"github.com/coderag/status"
 )
@@ -383,6 +384,7 @@ func RunCSharpAnalyser(sln string, outputDir string) ([]AnalyserResult, error) {
 	}
 
 	cmd := exec.Command(analyserExe, "scan", "--solution", sln, "--output", outputDir)
+	proc.HideWindow(cmd)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

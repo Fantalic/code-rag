@@ -12,6 +12,7 @@ import (
 	"github.com/coderag/diff"
 	"github.com/coderag/filter"
 	"github.com/coderag/parser"
+	"github.com/coderag/proc"
 	"github.com/coderag/status"
 )
 
@@ -284,6 +285,7 @@ func RunPythonAnalyser(projectDir string, outputDir string) ([]AnalyserResult, e
 	}
 
 	cmd := exec.Command(interpreter, script, "scan", "--dir", projectDir, "--output", outputDir)
+	proc.HideWindow(cmd)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

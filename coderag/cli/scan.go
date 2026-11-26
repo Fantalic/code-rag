@@ -53,14 +53,10 @@ func pushProjectStart(inputDir, ws, kind, baseURL string) {
 		log.Printf("Warning: registry upsert failed: %v", err)
 		return
 	}
-	_ = reg.SetFocused(saved.ID)
 	pc := projects.New(baseURL)
 	defer pc.Close()
-	if err := pc.Push(saved, true); err != nil {
+	if err := pc.Push(saved, false); err != nil {
 		log.Printf("Warning: project push to server failed: %v", err)
-	}
-	if err := pc.FocusPOST(saved.ID); err != nil {
-		log.Printf("Warning: project focus push failed: %v", err)
 	}
 }
 
@@ -85,7 +81,7 @@ func pushProjectDone(ws, inputDir, kind, baseURL string, s scanStats, finalStatu
 	}
 	pc := projects.New(baseURL)
 	defer pc.Close()
-	if err := pc.Push(saved, true); err != nil {
+	if err := pc.Push(saved, false); err != nil {
 		log.Printf("Warning: project done push failed: %v", err)
 	}
 	return nil
@@ -119,9 +115,7 @@ func scanCmd(c *cli.Context) error {
 
 		log.Printf("Clearing existing data from LightRAG...")
 		clearClient := crud.NewConfig()
-		if err := clearClient.SetWorkspace(ws); err != nil {
-			log.Printf("Warning: failed to set workspace for clear: %v", err)
-		}
+		clearClient.Workspace = ws
 		if err := clearClient.ClearAll(); err != nil {
 			return fmt.Errorf("failed to clear LightRAG: %w", err)
 		}
@@ -169,10 +163,8 @@ func scanCSharpProject(inputDir, ws, sln, analyserOut string, clean bool, client
 	rep.Stage("scan", "scan started (csharp): %s%s", inputDir, map[bool]string{true: " (--clean)", false: ""}[clean])
 	pushProjectStart(inputDir, ws, "csharp", client.BaseURL)
 
-	log.Printf("Setting workspace to '%s' for project %s", ws, inputDir)
-	if err := client.SetWorkspace(ws); err != nil {
-		log.Printf("Warning: failed to set workspace: %v (continuing with default)", err)
-	}
+	log.Printf("Using workspace '%s' for project %s", ws, inputDir)
+	client.Workspace = ws
 
 	log.Printf("Found solution: %s", sln)
 	rep.Detail("analyse", sln, "solution found")
@@ -220,10 +212,8 @@ func scanZigProject(inputDir, ws, projectDir, analyserOut string, clean bool, cl
 	rep.Stage("scan", "scan started (zig): %s%s", inputDir, map[bool]string{true: " (--clean)", false: ""}[clean])
 	pushProjectStart(inputDir, ws, "zig", client.BaseURL)
 
-	log.Printf("Setting workspace to '%s' for project %s", ws, inputDir)
-	if err := client.SetWorkspace(ws); err != nil {
-		log.Printf("Warning: failed to set workspace: %v (continuing with default)", err)
-	}
+	log.Printf("Using workspace '%s' for project %s", ws, inputDir)
+	client.Workspace = ws
 
 	log.Printf("Found Zig project root: %s", projectDir)
 	rep.Detail("analyse", projectDir, "Zig project root")
@@ -276,10 +266,8 @@ func scanPythonProject(inputDir, ws, projectDir, analyserOut string, clean bool,
 	rep.Stage("scan", "scan started (python): %s%s", inputDir, map[bool]string{true: " (--clean)", false: ""}[clean])
 	pushProjectStart(inputDir, ws, "python", client.BaseURL)
 
-	log.Printf("Setting workspace to '%s' for project %s", ws, inputDir)
-	if err := client.SetWorkspace(ws); err != nil {
-		log.Printf("Warning: failed to set workspace: %v (continuing with default)", err)
-	}
+	log.Printf("Using workspace '%s' for project %s", ws, inputDir)
+	client.Workspace = ws
 
 	log.Printf("Found Python project root: %s", projectDir)
 	rep.Detail("analyse", projectDir, "Python project root")

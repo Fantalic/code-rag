@@ -372,18 +372,25 @@ class LightRAGClient:
         base_url: str = "http://localhost:9621",
         api_key: Optional[str] = None,
         timeout: float = 30.0,
+        workspace: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.workspace = (workspace or "").strip()
         self.logger = logging.getLogger(__name__)
 
         headers = {}
         if api_key:
             headers["X-API-Key"] = api_key
+        if self.workspace:
+            headers["X-Coderag-Workspace"] = self.workspace
 
         self.client = httpx.AsyncClient(timeout=timeout, headers=headers)
-        self.logger.info(f"Initialized LightRAG client with base_url: {self.base_url}")
+        self.logger.info(
+            f"Initialized LightRAG client with base_url: {self.base_url}, "
+            f"workspace: {self.workspace or '(default)'}"
+        )
 
     async def __aenter__(self):
         return self

@@ -9,10 +9,12 @@
 
 | Command | Purpose |
 |---------|---------|
-| [`coderag start [dir]`](#coderag-start) | Start Docker + file watcher (foreground) |
+| [`coderag start [dir]`](#coderag-start) | Start Docker + file watcher (background by default) |
+| [`coderag logs start`](#coderag-logs) | Stream the background start log |
 | [`coderag scan [dir]`](#coderag-scan) | One-time re-index of a supported project (.sln, build.zig, or Python) |
 | [`coderag mcp [dir]`](#coderag-mcp) | Start the MCP stdio↔SSE bridge for AI agents |
-| [`coderag projects focus <path-or-id>`](#coderag-projects-focus) | Switch the graph workspace and `get_source` source root to another project |
+| [`coderag proxy`](#coderag-proxy-and-ui-serve) | Workspace-owning proxy for LightRAG |
+| [`coderag ui serve <workspace>`](#coderag-proxy-and-ui-serve) | Serve a browser UI pinned to one workspace |
 | [`coderag graph files/deps/cycles`](#coderag-graph) | File-level derived views of the graph |
 | [`coderag query "<text>"`](#coderag-query) | Natural-language question (LLM) |
 | [`coderag watch [dir]`](#coderag-watch) | File watcher only (no Docker orchestration) |
@@ -28,8 +30,17 @@ Global flags (apply to every command):
 | `--version` | Print the build version |
 | `--agent-help` | Print a compact CLI guide for AI agents (commands, MCP tools, docs) and exit |
 
-`start`, `scan`, `mcp`, and `projects focus` accept `-w, --workspace <name>`.
-`watch` accepts only `--workspace <name>` because `-w` means `--workers` there.
+`start`, `scan`, and `mcp` accept `-w, --workspace <name>`. `watch` accepts only
+`--workspace <name>` because `-w` means `--workers` there. Workspace selection is
+per session in MCP and per process in `coderag ui serve`; there is no global focus.
+
+`coderag start` reads `~/.coderag/config.json` (override with `CODERAG_CONFIG_FILE`):
+
+```json
+{"start":{"background":true,"mcp":true}}
+```
+
+Both defaults are `true`. `CODERAG_START_BACKGROUND` and `CODERAG_START_MCP` override the file. Set `background` to `false` to keep the old foreground behavior; set `mcp` to `false` to skip launching the host MCP server.
 
 If `<dir>` is omitted, the current directory is used. All paths are resolved to
 absolute paths before use.
@@ -46,12 +57,27 @@ coderag start ./myproject -w api
 1. Ensures Docker services are healthy for the project (starts them if not; the
    workspace is derived from the directory name).
 2. Runs an initial git-based sync (changed/deleted files vs `HEAD`).
-3. Starts a live watcher in the foreground.
-4. On `Ctrl+C`: stops the watcher; **Docker keeps running**.
+3. Starts a live watcher in a detached child process by default (stdout/stderr
+   appended to `~/.coderag/logs/start.log`; PID stored in `~/.coderag/run/start.pid`).
+4. On `Ctrl+C` of the foreground child: stops the watcher; **Docker keeps running**.
+5. Follow the background log with `coderag logs start`.
 
 The workspace name is the directory's base name (spaces/tabs → underscores). If
 LightRAG is up the CLI hot-swaps via `POST /workspace` without restarting containers
 and starts them only if down.
+
+`--foreground` forces foreground mode (no detachment), restoring the old behavior.
+
+## coderag logs
+
+```bash
+coderag logs start            # follow ~/.coderag/logs/start.log
+coderag logs start --no-follow  # print current contents and exit
+```
+
+Streams the log produced by the detached `start` child process. The PID file is
+`~/.coderag/run/start.pid`; without it the command returns an error suggesting
+you run `coderag start` first.
 
 ## 3. coderag scan
 
@@ -94,8 +120,10 @@ The connection point for MCP agents:
 2. Start the file watcher in the background (so the graph stays live).
 3. Bridge stdin/stdout (JSON-RPC) ↔ SSE. Blocking; agents control its lifecycle.
 
-`get_source` resolves relative `file_path` values from the focused project's root,
-which follows `coderag projects focus` without restarting MCP.
+`get_source` resolves relative `file_path` values from the source root registered
+for the session workspace. Call `init_workspace(workspace, path)` from the agent to
+register a new source root, or `set_workspace(workspace)` to switch sessions. No
+global focus file is used.
 
 Run it in the foreground of the session your agent launches — opencode, Claude
 Desktop, Cursor, etc. run this exact command for you. See [MCP_CLIENTS.md](MCP_CLIENTS.md).
@@ -189,21 +217,22 @@ The graph data in the `rag_data` volume is preserved.
 
 ---
 
-## 11. coderag projects focus
+## 11. coderag proxy and ui serve
 
 ```bash
-coderag projects focus <path-or-id>
-coderag projects focus --workspace api <path-or-id>
-coderag projects focus --url http://localhost:9621 <path-or-id>
+coderag proxy --port 9623 --lightrag-url http://127.0.0.1:9621
+coderag ui serve code-lightrag --port 9624
 ```
 
-Switches the active graph workspace and the `get_source` source root to another
-project. Resolves the registry entry by path or ID (creating a minimal entry for a
-new path), switches the active graph via `POST /workspace`, switches `get_source`
-by updating registry focus, hot-swaps without container restart, enforces the
-basename collision guard, and persists only explicit workspace overrides.
-`--url` / `-u` points at the LightRAG API used for the graph switch and project
-mirror; it defaults to `http://localhost:9621` and also reads `LIGHTRAG_URL`.
+`coderag proxy` owns the LightRAG workspace swap. It serialises requests and applies
+the caller's `X-Coderag-Workspace` header before forwarding to LightRAG, so two
+sessions never overwrite each other's workspace. `CODERAG_PROXY_URL` points clients
+at a non-default proxy address (default `http://127.0.0.1:9623`).
+
+`coderag ui serve <workspace>` starts a small read-only browser UI on
+`http://127.0.0.1:9624` by default. The UI is bound to the workspace given on the
+command line: it sends that header on every graph request and rejects
+`?workspace=` overrides. Use `--host` / `--port` to change the bind address.
 
 ---
 
@@ -259,7 +288,7 @@ curl "http://localhost:9621/graph/entity/exists?name=TestApp.OrderService"
 
 - Most commands exit non-zero with an explanatory message on failure (e.g. missing
   directory, no `.sln`, LightRAG start timeout after 120 s).
-- `mcp` and `start` are long-running; they only return on signal or error.
+- `mcp` is long-running and only returns on signal or error; `start` returns immediately in background mode and can be followed with `coderag logs start`.
 - Docker startup logs are captured to `<project>/.coderag/docker-logs/` after a
   successful start.
 

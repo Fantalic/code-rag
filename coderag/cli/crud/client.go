@@ -29,9 +29,12 @@ func (c *Config) httpClient() *http.Client {
 }
 
 func NewConfig() *Config {
-	url := os.Getenv("LIGHTRAG_URL")
+	url := os.Getenv("CODERAG_PROXY_URL")
 	if url == "" {
-		url = "http://localhost:9621"
+		url = os.Getenv("LIGHTRAG_URL")
+	}
+	if url == "" {
+		url = "http://127.0.0.1:9623"
 	}
 	timeout := os.Getenv("LIGHTRAG_TIMEOUT")
 	d := DefaultTimeout
@@ -51,6 +54,10 @@ func (c *Config) Headers() map[string]string {
 	h := map[string]string{"Content-Type": "application/json"}
 	if c.APIKey != "" {
 		h["X-API-Key"] = c.APIKey
+	}
+	// The proxy uses this header to select the workspace.
+	if c.Workspace != "" {
+		h["X-Coderag-Workspace"] = c.Workspace
 	}
 	return h
 }

@@ -53,9 +53,20 @@ with Ollama. This is opt-in and only for prose.
 |-----------|---------|---------|
 | `coderag` CLI | host | fsnotify needs low latency; the analyser spawns subprocesses; the MCP bridge connects host agents |
 | LightRAG API | Docker | long-running service; containerization = isolation + reproducible env |
-| MCP server | Docker | sits next to LightRAG; talks to it over an internal network |
+| MCP server | host | one FastMCP process serves all bridge sessions; workspace state is per session |
 | WebUI | Docker | served by LightRAG's static files |
 | Ollama | host | GPU access is simplest without GPU passthrough |
+
+By default `coderag start` detaches a child process, stores its PID under
+`~/.coderag/run/`, streams output to `~/.coderag/logs/start.log`, and
+`start.mcp` controls whether `ensureMCP` launches the host MCP server alongside
+the watcher.
+
+`coderag mcp <dir>` sends the project workspace in the `X-Coderag-Workspace` SSE
+header. The MCP server stores it by `session_id` and forwards it on every LightRAG
+call through the workspace-owning proxy. There is no global focus or workspace file
+swap: concurrent sessions stay isolated. `coderag ui serve <workspace>` follows the
+same contract in a browser, with no workspace selector.
 
 ## 4. Change detection
 
@@ -131,7 +142,7 @@ code-lightrag/
 │   │   ├── watcher/  diff/  pipeline/  parser/  router/  filter/  graph/  crud/
 │   │   └── analysers/csharp/     C# analyser (standalone binary)
 │   ├── lightrag/                 LightRAG fork (Python, Docker image source)
-│   └── mcp/                      Python MCP server (Docker, :9622)
+│   └── mcp/                      Python MCP server (host process, :9622)
 ├── scripts/setup.{sh,ps1}        one-shot installers
 ├── scripts/dev/                  diagnostics + runtime-test.sh smoke test
 ├── Dockerfile, docker-compose.yml

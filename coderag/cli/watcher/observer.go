@@ -11,11 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fsnotify/fsnotify"
 	"github.com/coderag/crud"
 	"github.com/coderag/pipeline"
+	"github.com/coderag/proc"
 	"github.com/coderag/router"
 	"github.com/coderag/status"
+	"github.com/fsnotify/fsnotify"
 )
 
 type Config struct {
@@ -83,12 +84,12 @@ func NewWatcher(cfg *Config) (*Watcher, error) {
 		cfg.UseGit = false
 	}
 	return &Watcher{
-		config:    cfg,
-		debouncer: NewDebouncer(cfg.DebounceSecs),
-		workQueue: make(chan Event, 1000),
-		stopEvent: make(chan struct{}),
+		config:     cfg,
+		debouncer:  NewDebouncer(cfg.DebounceSecs),
+		workQueue:  make(chan Event, 1000),
+		stopEvent:  make(chan struct{}),
 		fileHashes: make(map[string]string),
-		solutions: make(map[string]chan struct{}),
+		solutions:  make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -201,12 +202,14 @@ func (w *Watcher) initialSync() error {
 
 func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
 	cmd := exec.Command("git", "rev-parse", "HEAD")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("no git history")
 	}
 
 	cmd = exec.Command("git", "diff", "--name-only", "HEAD")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	output, err := cmd.Output()
 	if err != nil {
@@ -226,6 +229,7 @@ func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
 
 	// Also check staged changes
 	cmd = exec.Command("git", "diff", "--cached", "--name-only")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	output, err = cmd.Output()
 	if err == nil {
@@ -252,12 +256,14 @@ func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
 
 func (w *Watcher) getGitDeletedFiles() []string {
 	cmd := exec.Command("git", "rev-parse", "HEAD")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	if err := cmd.Run(); err != nil {
 		return nil
 	}
 
 	cmd = exec.Command("git", "diff", "--name-only", "HEAD")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	output, err := cmd.Output()
 	if err != nil {
@@ -477,6 +483,7 @@ func (w *Watcher) gitWatcher() {
 
 func (w *Watcher) checkGitChanges() {
 	cmd := exec.Command("git", "diff", "--name-only", "HEAD")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	output, err := cmd.Output()
 	if err != nil {
@@ -521,6 +528,7 @@ func (w *Watcher) checkGitChanges() {
 		w.workQueue <- Event{Path: cleanPath, ChangeType: changeType}
 	}
 	cmd = exec.Command("git", "diff", "--cached", "--name-only")
+	proc.HideWindow(cmd)
 	cmd.Dir = w.config.InputDir
 	output, err = cmd.Output()
 	if err != nil {

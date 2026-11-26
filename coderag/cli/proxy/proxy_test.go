@@ -1,0 +1,75 @@
+package proxy
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func response(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestProxyAppliesWorkspacePerRequest(t *testing.T) {
+	var swaps []string
+
+	s := NewServer("http://light.test")
+	s.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/workspace" && req.Method == http.MethodPost {
+			var v struct {
+				Workspace string `json:"workspace"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&v); err != nil {
+				return nil, err
+			}
+			swaps = append(swaps, v.Workspace)
+			return response(`{"ok":true}`), nil
+		}
+		last := ""
+		if len(swaps) > 0 {
+			last = swaps[len(swaps)-1]
+		}
+		return response(`{"workspace":"` + last + `"}`), nil
+	})}
+
+	h := s.Handler()
+	for _, ws := range []string{"proj-a", "proj-b"} {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.local/graph", nil)
+		req.Header.Set(HeaderWorkspace, ws)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d body = %q", rec.Code, rec.Body.String())
+		}
+		if body := rec.Body.String(); !strings.Contains(body, ws) {
+			t.Fatalf("body %q does not contain workspace %q", body, ws)
+		}
+	}
+
+	if len(swaps) != 2 || swaps[0] != "proj-a" || swaps[1] != "proj-b" {
+		t.Fatalf("swaps = %v", swaps)
+	}
+}
+
+func TestProxyHealth(t *testing.T) {
+	h := NewServer("http://127.0.0.1:1").Handler()
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/health", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+}

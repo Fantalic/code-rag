@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from dotenv import load_dotenv
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 from .client import LightRAGAPIError, LightRAGClient, LightRAGError
 from .models import AddNoteResponse
@@ -37,17 +37,117 @@ def _get_lightrag_url() -> str:
     )
 
 
-def _get_lightrag_client() -> LightRAGClient:
+def _get_lightrag_client(workspace: str = "") -> LightRAGClient:
     base_url = _get_lightrag_url()
     api_key = os.getenv("LIGHTRAG_API_KEY", None)
     timeout = float(os.getenv("LIGHTRAG_TIMEOUT", "30.0"))
-    return LightRAGClient(base_url=base_url, api_key=api_key, timeout=timeout)
+    return LightRAGClient(
+        base_url=base_url, api_key=api_key, timeout=timeout, workspace=workspace
+    )
 
 
 mcp_server = FastMCP(
     name="coderag-mcp",
     instructions="LightRAG knowledge graph MCP server for codebase exploration.",
 )
+
+# Workspace is session state: each SSE session starts with the bridge's
+# workspace and may switch it with set_workspace/init_workspace. A global focus
+# file is never written or read.
+_session_workspaces: dict[str, str] = {}
+
+
+def _session_key(ctx: Context) -> str:
+    request = ctx.request_context.request
+    query = getattr(request, "query_params", {}) or {}
+    return str(query.get("session_id") or "default")
+
+
+def _session_workspace(ctx: Context) -> str:
+    """Return the workspace for this session, initialized from the request header."""
+    key = _session_key(ctx)
+    request = ctx.request_context.request
+    headers = getattr(request, "headers", {}) or {}
+    offered = str(headers.get("x-coderag-workspace") or "").strip()
+    if offered:
+        _session_workspaces[key] = offered
+    return _session_workspaces.get(key, "")
+
+
+def _client_for(ctx: Context) -> LightRAGClient:
+    return _get_lightrag_client(workspace=_session_workspace(ctx))
+
+
+def _registry_file() -> str:
+    configured = os.getenv("CODERAG_REGISTRY_FILE", "").strip()
+    return configured or os.path.join(
+        os.path.expanduser("~"), ".coderag", "projects.json"
+    )
+
+
+def _read_registry() -> dict:
+    try:
+        with open(_registry_file(), encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _register_workspace(workspace: str, path: str) -> str:
+    """Add a workspace→path mapping to the host registry without setting focus."""
+    absolute = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(absolute):
+        raise ValueError(f"not a directory: {absolute}")
+    data = _read_registry()
+    projects = data.setdefault("projects", [])
+    if not isinstance(projects, list):
+        projects = []
+        data["projects"] = projects
+    entry = next((p for p in projects if (p or {}).get("id") == workspace), None)
+    if entry is None:
+        entry = {
+            "id": workspace,
+            "name": workspace,
+            "path": absolute,
+            "workspace": workspace,
+            "created_at": int(time.time()),
+        }
+        projects.append(entry)
+    else:
+        entry["path"] = absolute
+        entry["workspace"] = workspace
+    os.makedirs(os.path.dirname(_registry_file()), exist_ok=True)
+    with open(_registry_file(), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    return absolute
+
+
+@mcp_server.tool(name="set_workspace")
+async def set_workspace(workspace: str, ctx: Context) -> dict:
+    """Switch this session's graph workspace. The workspace is sent as a header on every LightRAG request and does not affect other sessions. See `coderag --agent-help`."""
+    workspace = workspace.strip()
+    if not workspace:
+        return _error("set_workspace", ValueError("workspace must not be empty"))
+    _session_workspaces[_session_key(ctx)] = workspace
+    return {"workspace": workspace, "session": _session_key(ctx)}
+
+
+@mcp_server.tool(name="init_workspace")
+async def init_workspace(workspace: str, path: str, ctx: Context) -> dict:
+    """Register a workspace→source-root mapping and switch this session to it. Does not change any global focus. See `coderag --agent-help`."""
+    workspace = workspace.strip()
+    if not workspace:
+        return _error("init_workspace", ValueError("workspace must not be empty"))
+    try:
+        root = _register_workspace(workspace, path)
+    except (OSError, ValueError) as exc:
+        return _error("init_workspace", exc)
+    _session_workspaces[_session_key(ctx)] = workspace
+    return {
+        "workspace": workspace,
+        "source_root": root,
+        "session": _session_key(ctx),
+    }
 
 
 # @mcp_server.tool()  # CLI-only: not registered with FastMCP.
@@ -76,7 +176,7 @@ async def get_related_files(
 
 @mcp_server.tool(name="file_dependencies")
 async def get_file_dependencies(
-    file_path: str, page: int = 1, per_page: int = 100
+    ctx: Context, file_path: str, page: int = 1, per_page: int = 100
 ) -> dict:
     """Files that depend on or are depended on by a given file, e.g. "src/Services/OrderService.cs". See `coderag --agent-help`.
 
@@ -85,7 +185,7 @@ async def get_file_dependencies(
         page: 1-based page number (default 1).
         per_page: Items per page, 1-1000 (default 100).
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.get_file_dependencies(file_path)
     except LightRAGError as e:
@@ -108,14 +208,16 @@ async def get_file_dependencies(
 
 
 @mcp_server.tool(name="detect_circular_dependencies")
-async def file_dependency_cycles(page: int = 1, per_page: int = 100) -> dict:
+async def file_dependency_cycles(
+    ctx: Context, page: int = 1, per_page: int = 100
+) -> dict:
     """Detect circular dependencies in the codebase. See `coderag --agent-help`.
 
     Args:
         page: 1-based page number (default 1).
         per_page: Items per page, 1-1000 (default 100).
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.file_dependency_cycles()
     except LightRAGError as e:
@@ -145,9 +247,9 @@ async def get_file_stats() -> dict:
 
 
 @mcp_server.tool(name="exists_in_codebase")
-async def check_entity_exists(entity_name: str) -> dict:
+async def check_entity_exists(ctx: Context, entity_name: str) -> dict:
     """True if a class, method, interface, property, namespace, or enum is in the codebase by qualified name (e.g. "MyApp.OrderService.PlaceOrder"). See `coderag --agent-help`."""
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.check_entity_exists(entity_name)
         return _serialize(result)
@@ -159,6 +261,7 @@ async def check_entity_exists(entity_name: str) -> dict:
 
 @mcp_server.tool(name="codebase_overview")
 async def get_knowledge_graph(
+    ctx: Context,
     max_depth: int = 1,
     view: str = "summary",
     limit: int = 200,
@@ -201,7 +304,7 @@ async def get_knowledge_graph(
     limit = max(1, min(limit, 1000))
     offset = max(0, offset)
 
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         graph = await client.get_knowledge_graph(max_depth=depth)
         if view_norm == "summary":
@@ -244,9 +347,9 @@ async def get_graph_labels(
 
 
 @mcp_server.tool(name="attach_note_to_node")
-async def add_note_to_entity(entity_name: str, note_text: str) -> dict:
+async def add_note_to_entity(ctx: Context, entity_name: str, note_text: str) -> dict:
     """Attach a free-text note to a node to record guidance, observations, or context for future agents. See `coderag --agent-help`."""
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await _handle_add_note(client, entity_name, note_text)
         return _serialize(result)
@@ -257,9 +360,9 @@ async def add_note_to_entity(entity_name: str, note_text: str) -> dict:
 
 
 @mcp_server.tool(name="get_notes")
-async def get_notes_for_node(node_name: str) -> dict:
+async def get_notes_for_node(ctx: Context, node_name: str) -> dict:
     """Return all notes attached to a node (most recent first). See `coderag --agent-help`."""
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         notes = await _list_notes_for_node(client, node_name)
         return {"node": node_name, "notes": notes, "total": len(notes)}
@@ -271,26 +374,26 @@ async def get_notes_for_node(node_name: str) -> dict:
 
 # Thin aliases with agent-friendly names; they call the same handlers.
 @mcp_server.tool(name="add_note")
-async def add_note_alias(entity_name: str, note_text: str) -> dict:
+async def add_note_alias(ctx: Context, entity_name: str, note_text: str) -> dict:
     """Alias of attach_note_to_node. See `coderag --agent-help`."""
-    return await add_note_to_entity(entity_name, note_text)
+    return await add_note_to_entity(ctx, entity_name, note_text)
 
 
 @mcp_server.tool(name="list_notes")
-async def list_notes_alias(entity_name: str) -> dict:
+async def list_notes_alias(ctx: Context, entity_name: str) -> dict:
     """Alias of get_notes. See `coderag --agent-help`."""
-    return await get_notes_for_node(entity_name)
+    return await get_notes_for_node(ctx, entity_name)
 
 
 @mcp_server.tool(name="query_codebase")
-async def query_data(query: str, page: int = 1, per_page: int = 100) -> dict:
+async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 100) -> dict:
     """Semantic vector search over the codebase — no LLM involved: the query is embedded with the configured embedding model and matched against entity/relationship vector stores. Returns matching entities (with source spans when known) and relationships. Note: text-chunk hits only exist for prose documents ingested via LLM ingestion — indexed source files live in the graph, not the chunk store; use get_source(entity_name) for exact code lines. See `coderag --agent-help`.
 
     Pagination: ``page`` (1-based, default 1) and ``per_page`` (default 100,
     max 1000) bound all four result lists.  The ``pagination`` metadata
     describes the ``entities`` list.
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.query_data(query)
         data = _serialize(result)
@@ -330,9 +433,9 @@ async def query_data(query: str, page: int = 1, per_page: int = 100) -> dict:
 
 
 @mcp_server.tool(name="index_coverage")
-async def index_coverage() -> dict:
+async def index_coverage(ctx: Context) -> dict:
     """Disclose what the indexer did and did NOT index: per-project file counts, skipped files with reasons, and scan timestamps — so silent coverage gaps become visible. Requires a scan with COVERAGE reporting (coderag >= current). See `coderag --agent-help`."""
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         graph = await client.get_knowledge_graph(label="*")
     except LightRAGError as e:
@@ -379,7 +482,11 @@ async def index_coverage() -> dict:
 
 @mcp_server.tool(name="what_changed")
 async def what_changed(
-    hours: float = 24.0, since: str = "", page: int = 1, per_page: int = 100
+    ctx: Context,
+    hours: float = 24.0,
+    since: str = "",
+    page: int = 1,
+    per_page: int = 100,
 ) -> dict:
     """List recent index changes (added/removed/updated symbols per file) from CHANGELOG records written by watch-mode re-scans. `hours` windows back from now; `since` (ISO like 2026-08-23T10:00:00Z or epoch seconds) overrides `hours` when given. See `coderag --agent-help`.
 
@@ -389,7 +496,7 @@ async def what_changed(
         page: 1-based page number (default 1).
         per_page: Items per page, 1-1000 (default 100).
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         graph = await client.get_knowledge_graph(label="*")
     except LightRAGError as e:
@@ -436,53 +543,42 @@ async def what_changed(
     }
 
 
-def _resolve_source_root() -> str:
-    """Resolve the active project's source root from the host registry focus.
-
-    The host-side MCP reads the CLI's focused project path so `get_source`
-    follows `coderag projects focus` without a restart. SOURCE_ROOT remains
-    a fallback for deployments that do not share the host registry.
-    """
-    reg_file = os.getenv("CODERAG_REGISTRY_FILE", "").strip()
-    if not reg_file:
-        reg_file = os.path.join(os.path.expanduser("~"), ".coderag", "projects.json")
-    current_file = os.path.splitext(reg_file)[0] + ".current.json"
-    try:
-        with open(current_file, encoding="utf-8") as fh:
-            focused_id = (json.load(fh) or {}).get("id", "")
-        if focused_id:
-            with open(reg_file, encoding="utf-8") as fh:
-                projects = (json.load(fh) or {}).get("projects", [])
-            for project in projects:
-                if project.get("id") == focused_id:
-                    path = str(project.get("path", "")).strip()
+def _resolve_source_root(workspace: str) -> str:
+    """Resolve the session workspace's source root from the host registry."""
+    if workspace:
+        try:
+            for project in _read_registry().get("projects") or []:
+                if not isinstance(project, dict):
+                    continue
+                if project.get("id") == workspace or project.get("workspace") == workspace:
+                    path = str(project.get("path") or "").strip()
                     if path and os.path.isdir(path):
                         return path
-    except (OSError, ValueError, TypeError):
-        pass
+        except (OSError, ValueError, TypeError):
+            pass
     return os.getenv("SOURCE_ROOT", "").strip()
 
 
 @mcp_server.tool(name="get_source")
 async def get_source(
+    ctx: Context,
     entity_name: str = "",
     file_path: str = "",
     start_line: int = 0,
     end_line: int = 0,
     max_lines: int = 120,
 ) -> dict:
-    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. The source root follows the focused project in the CLI registry; SOURCE_ROOT is a fallback. See `coderag --agent-help`."""
-    root = _resolve_source_root()
+    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. The source root follows this session's workspace; SOURCE_ROOT is a fallback. See `coderag --agent-help`."""
+    root = _resolve_source_root(_session_workspace(ctx))
     if not root:
         return _error(
             "get_source",
             RuntimeError(
-                "No source root available. Run `coderag projects focus <path>` "
-                "so the MCP server can resolve the active project, or set "
-                "SOURCE_ROOT to the analyzed workspace."
+                "No source root available. Call init_workspace(workspace, path) "
+                "for this session, or set SOURCE_ROOT to the analyzed workspace."
             ),
         )
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         if entity_name and not (start_line and end_line):
             graph = await client.get_knowledge_graph(label="*")
@@ -527,6 +623,7 @@ async def get_entity_neighbors(entity_name: str) -> dict:
 
 @mcp_server.tool(name="node_details")
 async def get_node_details(
+    ctx: Context,
     entity_name: str,
     view: str = "details",
     relation_type: str = "",
@@ -562,7 +659,7 @@ async def get_node_details(
     else:
         client_limit = per_page
 
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.get_node_details(
             entity_name=entity_name,
@@ -626,6 +723,7 @@ async def list_entities_by_type(
 
 @mcp_server.tool(name="get_nodes")
 async def get_nodes(
+    ctx: Context,
     entity_type: str = "",
     name: str = "",
     file_path: str = "",
@@ -643,7 +741,7 @@ async def get_nodes(
     `connected_to` (only nodes touching this one).
     Empty/omitted filters are no-ops; all filters AND-combine. Paginated via `limit`/`offset` (legacy) or `page`/`per_page` (1-based, default 100). If either legacy arg differs from its default (limit!=100 or offset!=0) it is authoritative and overrides page/per_page; otherwise offset/limit are derived from page/per_page. Entities include `start_line`/`end_line` source spans when known. See `coderag --agent-help`.
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         page, per_page = normalize_page_args(page, per_page)
     except ValueError as exc:
@@ -675,6 +773,7 @@ async def get_nodes(
 
 @mcp_server.tool(name="dead_code")
 async def find_dead_code(
+    ctx: Context,
     min_age_days: int = 0,
     entity_type: str = "",
     page: int = 1,
@@ -688,7 +787,7 @@ async def find_dead_code(
         page: 1-based page number (default 1).
         per_page: Items per page, 1-1000 (default 100).
     """
-    client = _get_lightrag_client()
+    client = _client_for(ctx)
     try:
         result = await client.find_dead_code(
             min_age_days=min_age_days,
