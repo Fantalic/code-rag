@@ -961,8 +961,9 @@ func statusCmd(c *cli.Context) error {
 			defer resp.Body.Close()
 			if resp.StatusCode < 400 {
 				var health struct {
-					WebUIEnabled bool `json:"webui_enabled"`
-					Configuration struct {
+					LightRAGStopped bool `json:"lightrag_stopped"`
+					WebUIEnabled    bool `json:"webui_enabled"`
+					Configuration   struct {
 						Workspace string `json:"workspace"`
 					} `json:"configuration"`
 				}
@@ -973,8 +974,14 @@ func statusCmd(c *cli.Context) error {
 					} else {
 						webuiStatus = "disabled"
 					}
+					if health.LightRAGStopped {
+						lightragStatus = "idle-stopped (wakes on demand)"
+					} else {
+						lightragStatus = "running"
+					}
+				} else {
+					lightragStatus = "running"
 				}
-				lightragStatus = "running"
 			} else {
 				lightragStatus = fmt.Sprintf("error (HTTP %d)", resp.StatusCode)
 			}

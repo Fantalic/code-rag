@@ -93,3 +93,38 @@ func TestWSLEnvOverrides(t *testing.T) {
 		t.Errorf("wsl env override = %+v, want alice/dropcache", cfg.WSL)
 	}
 }
+
+func TestIdleDefaultsFileAndEnv(t *testing.T) {
+	t.Setenv("CODERAG_CONFIG_FILE", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("CODERAG_LIGHTRAG_IDLE_STOP_SECONDS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Idle.LightRAGStopSeconds != 900 {
+		t.Fatalf("default idle stop = %d, want 900", cfg.Idle.LightRAGStopSeconds)
+	}
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"idle":{"lightragStopSeconds":0}}`), 0644); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	t.Setenv("CODERAG_CONFIG_FILE", configPath)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Idle.LightRAGStopSeconds != 0 {
+		t.Fatalf("file idle stop = %d, want 0", cfg.Idle.LightRAGStopSeconds)
+	}
+
+	t.Setenv("CODERAG_LIGHTRAG_IDLE_STOP_SECONDS", "120")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Idle.LightRAGStopSeconds != 120 {
+		t.Fatalf("env idle stop = %d, want 120", cfg.Idle.LightRAGStopSeconds)
+	}
+}

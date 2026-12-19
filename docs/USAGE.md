@@ -40,7 +40,8 @@ per session in MCP and per process in `coderag ui`; there is no global focus.
 ```json
 {
   "start": {"background": true, "mcp": true},
-  "wsl": {"defaultUser": "root", "autoMemoryReclaim": "gradual"}
+  "wsl": {"defaultUser": "root", "autoMemoryReclaim": "gradual"},
+  "idle": {"lightragStopSeconds": 900}
 }
 ```
 
@@ -55,6 +56,15 @@ merges configured values into `~/.wslconfig` — `[user] default=...` and
 `~/.wslconfig.bak` backup when the file changes. Run `wsl --shutdown` (then
 restart Podman and coderag) for WSL to apply the change. The Windows setup
 wizard prompts for these values and writes them to `.env` and `~/.wslconfig`.
+
+`idle.lightragStopSeconds` (default `900` = 15 minutes) controls automatic
+shutdown of the LightRAG container: when the workspace proxy has seen no
+requests for that long it stops the container (freeing its RAM) and starts it
+again on the next MCP/CLI request. The first request after idle takes roughly
+3–5 s longer. Set it to `0` to keep the container always running;
+`CODERAG_LIGHTRAG_IDLE_STOP_SECONDS` overrides it (also read from repo `.env`).
+If the built-in WebUI is enabled the proxy leaves the container running because
+direct WebUI traffic on `:9621` bypasses the proxy.
 
 If `<dir>` is omitted, the current directory is used. All paths are resolved to
 absolute paths before use.

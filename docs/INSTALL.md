@@ -301,6 +301,7 @@ re-download nothing once binaries and models are present.
 | `LIGHTRAG_WEBUI` | `0` (via coderag compose) | Built-in LightRAG WebUI is off by default with `coderag start`; set `1` to enable it on start, or run `coderag webui` to start it on demand |
 | `CODERAG_WSL_DEFAULT_USER` | unset | Optional Windows WSL2 setting merged into `[user] default` in `~/.wslconfig` by `coderag start` (also settable in `~/.coderag/config.json` `wsl.defaultUser`) |
 | `CODERAG_WSL_AUTO_MEMORY_RECLAIM` | unset | Optional Windows WSL2 setting merged into `[wsl2] autoMemoryReclaim` in `~/.wslconfig` (e.g. `gradual`, `dropcache`; requires `wsl --shutdown`; also `wsl.autoMemoryReclaim` in config.json) |
+| `CODERAG_LIGHTRAG_IDLE_STOP_SECONDS` | `900` | Idle seconds before the proxy stops the LightRAG container (frees RAM; next request wakes it in ~3–5 s); `0` disables idle shutdown; also `idle.lightragStopSeconds` in config.json |
 | `EMBED_ALIAS` | `qwen3-embedding-0.6b` | Model alias LightRAG requests from the server |
 | `OLLAMA_HOST` (ollama only) | `http://host.docker.internal:11434` | Linux with host networking → `http://localhost:11434` |
 | `LLM_MODEL` | `phi3.5:latest` | Code LLM for `coderag query` / prose ingestion — any local model you pulled, or an Ollama cloud model (e.g. `qwen3-coder:480b-cloud`, free tokens) |

@@ -23,10 +23,19 @@ type WSLSettings struct {
 	AutoMemoryReclaim string `json:"autoMemoryReclaim,omitempty"`
 }
 
+// IdleSettings controls automatic shutdown of idle services.
+type IdleSettings struct {
+	// LightRAGStopSeconds is how long the workspace proxy waits without
+	// requests before stopping the LightRAG container. Default 900 (15 min);
+	// 0 disables idle shutdown. The proxy restarts the container on demand.
+	LightRAGStopSeconds int `json:"lightragStopSeconds"`
+}
+
 // Config is the top-level configuration shape.
 type Config struct {
 	Start StartSettings `json:"start"`
 	WSL   WSLSettings   `json:"wsl"`
+	Idle  IdleSettings  `json:"idle"`
 }
 
 // Load reads the config from CODERAG_CONFIG_FILE (if set) or ~/.coderag/config.json.
@@ -34,9 +43,11 @@ type Config struct {
 // Environment variables CODERAG_START_BACKGROUND and CODERAG_START_MCP override
 // file values when set to a valid boolean string. CODERAG_WSL_DEFAULT_USER and
 // CODERAG_WSL_AUTO_MEMORY_RECLAIM override the wsl section when non-empty.
+// CODERAG_LIGHTRAG_IDLE_STOP_SECONDS overrides idle.lightragStopSeconds.
 func Load() (*Config, error) {
 	cfg := &Config{
 		Start: StartSettings{Background: true, MCP: true},
+		Idle:  IdleSettings{LightRAGStopSeconds: 900},
 	}
 
 	configPath := os.Getenv("CODERAG_CONFIG_FILE")
@@ -73,6 +84,11 @@ func Load() (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("CODERAG_WSL_AUTO_MEMORY_RECLAIM")); v != "" {
 		cfg.WSL.AutoMemoryReclaim = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CODERAG_LIGHTRAG_IDLE_STOP_SECONDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.Idle.LightRAGStopSeconds = n
+		}
 	}
 
 	return cfg, nil

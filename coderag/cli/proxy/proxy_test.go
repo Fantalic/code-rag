@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -97,5 +100,98 @@ func TestProxySkipsSwapWhenWorkspaceAlreadyActive(t *testing.T) {
 	}
 	if swaps != 0 {
 		t.Fatalf("POST /workspace called %d times for the already-active workspace; want 0", swaps)
+	}
+}
+
+func TestProxyWakesStoppedUpstream(t *testing.T) {
+	var started atomic.Int32
+	s := NewServerWithOptions("http://light.test", Options{
+		StartUpstream: func() error {
+			started.Add(1)
+			return nil
+		},
+	})
+	s.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.Path == "/health":
+			return response(`{"status":"ok","webui_enabled":false}`), nil
+		case req.URL.Path == "/workspace" && req.Method == http.MethodGet:
+			return response(`{"workspace":"proj-a"}`), nil
+		default:
+			return response(`{"ok":true}`), nil
+		}
+	})}
+	s.stopped.Store(true)
+
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/graph", nil)
+	req.Header.Set(HeaderWorkspace, "proj-a")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q", rec.Code, rec.Body.String())
+	}
+	if started.Load() != 1 {
+		t.Fatalf("startUpstream called %d times, want 1", started.Load())
+	}
+	if s.stopped.Load() {
+		t.Fatal("expected proxy to mark upstream as awake")
+	}
+}
+
+func TestProxyIdleStopsAndWakes(t *testing.T) {
+	var running atomic.Bool
+	running.Store(true)
+	var stops, starts atomic.Int32
+	s := NewServerWithOptions("http://light.test", Options{
+		IdleTimeout:       80 * time.Millisecond,
+		IdleCheckInterval: 20 * time.Millisecond,
+		StopUpstream: func() error {
+			stops.Add(1)
+			running.Store(false)
+			return nil
+		},
+		StartUpstream: func() error {
+			starts.Add(1)
+			running.Store(true)
+			return nil
+		},
+	})
+	s.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if !running.Load() {
+			return nil, fmt.Errorf("connection refused")
+		}
+		switch {
+		case req.URL.Path == "/health":
+			return response(`{"status":"ok","webui_enabled":false}`), nil
+		case req.URL.Path == "/workspace" && req.Method == http.MethodGet:
+			return response(`{"workspace":"proj-a"}`), nil
+		default:
+			return response(`{"ok":true}`), nil
+		}
+	})}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !s.stopped.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s.stopped.Load() {
+		t.Fatal("expected idle loop to stop upstream")
+	}
+	if stops.Load() != 1 {
+		t.Fatalf("stopUpstream called %d times, want 1", stops.Load())
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/graph", nil)
+	req.Header.Set(HeaderWorkspace, "proj-a")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q", rec.Code, rec.Body.String())
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("startUpstream called %d times, want 1", starts.Load())
+	}
+	if s.stopped.Load() {
+		t.Fatal("expected proxy to mark upstream as awake after request")
 	}
 }
