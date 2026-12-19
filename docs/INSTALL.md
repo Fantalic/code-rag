@@ -55,7 +55,9 @@ after you confirm (~1.3 GB).
 
 `coderag start` / `coderag scan` auto-start `llama-server` on `127.0.0.1:1240`
 (`--embedding --pooling last`, alias `qwen3-embedding-0.6b`, dim 1024). It launches
-detached and polls `/health`; the log is at `~/.coderag/logs/llamacpp.log`.
+detached and polls `/health`; the log is at `~/.coderag/logs/llamacpp.log`. The
+server unloads the model from VRAM after 60 idle seconds and wakes automatically
+on the next embedding request (~1s); the next start after a full stop takes ~2s.
 
 The LightRAG container is configured with:
 
@@ -68,7 +70,8 @@ EMBEDDING_DIM=1024
 ```
 
 Env knobs: `EMBED_PORT` (`1240`), `EMBED_DEVICE` (`CUDA0`; `cpu` disables GPU),
-`EMBED_CONTEXT` (`32768`), `EMBED_ALIAS` (`qwen3-embedding-0.6b`),
+`EMBED_CONTEXT` (`2048`), `EMBED_SLEEP_IDLE_SECONDS` (`60`; `0`/`-1` disables
+idle VRAM release), `EMBED_ALIAS` (`qwen3-embedding-0.6b`),
 `LLAMA_SERVER_EXE`, `EMBEDDING_MODEL_PATH` (see §6).
 
 ### Ollama backend (optional)
@@ -293,7 +296,9 @@ re-download nothing once binaries and models are present.
 | `EMBEDDING_MODEL_PATH` | `~/.coderag/models/Qwen3-Embedding-0.6B-Q8_0.gguf` | Override the GGUF embedding model path |
 | `EMBED_PORT` | `1240` | Port the llama.cpp embedding server listens on (`127.0.0.1:1240`) |
 | `EMBED_DEVICE` | `CUDA0` | `cpu` disables GPU offload |
-| `EMBED_CONTEXT` | `32768` | llama.cpp context size |
+| `EMBED_CONTEXT` | `2048` | llama.cpp context size; entity/relation embedding inputs are small (~750 tokens max), raise only if you embed much longer text |
+| `EMBED_SLEEP_IDLE_SECONDS` | `60` | Idle seconds before llama-server unloads the model from VRAM (wakes on next request); `0` or `-1` disables idle sleep |
+| `LIGHTRAG_WEBUI` | `0` (via coderag compose) | Built-in LightRAG WebUI is off by default with `coderag start`; set `1` to enable it on start, or run `coderag webui` to start it on demand |
 | `EMBED_ALIAS` | `qwen3-embedding-0.6b` | Model alias LightRAG requests from the server |
 | `OLLAMA_HOST` (ollama only) | `http://host.docker.internal:11434` | Linux with host networking → `http://localhost:11434` |
 | `LLM_MODEL` | `phi3.5:latest` | Code LLM for `coderag query` / prose ingestion — any local model you pulled, or an Ollama cloud model (e.g. `qwen3-coder:480b-cloud`, free tokens) |
@@ -332,8 +337,11 @@ container mount and the `SOURCE_ROOT` used by `get_source`.
 The default host llama.cpp embedding server on `:1240` (`qwen3-embedding-0.6b`, dim
 1024) is auto-managed by `coderag start` / `coderag scan`, so the old `:8081` override
 is no longer required for embedding. The server runs with
-`--embedding --pooling last -c 32768`; Qwen3 embeddings use the last token, and
-llama.cpp rejects OpenAI-compatible requests when pooling is `none`.
+`--embedding --pooling last -c 2048 --cache-ram 0 --sleep-idle-seconds 60`;
+Qwen3 embeddings use the last token, and llama.cpp rejects OpenAI-compatible
+requests when pooling is `none`. `--sleep-idle-seconds` frees all GPU memory
+when idle while keeping `/health` at 200; the next request reloads the model in
+about a second.
 
 ## 7. Troubleshooting
 

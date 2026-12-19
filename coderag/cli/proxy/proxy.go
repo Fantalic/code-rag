@@ -104,13 +104,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		ws = s.currentWorkspace
 	}
 	if ws != "" {
-		respBody, status, err := s.applyWorkspace(ws)
-		if err != nil {
+		if err := s.ensureWorkspace(ws); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		_ = respBody
-		_ = status
 	}
 
 	// Build upstream request: same method, full URI, body.
@@ -148,6 +145,43 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, resp.Body)
+}
+
+// upstreamWorkspace asks LightRAG which workspace is active without changing
+// it (GET /workspace is cheap and does not reload the graph).
+func (s *Server) upstreamWorkspace() (string, error) {
+	resp, err := s.client.Get(s.lightragURL + "/workspace")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("workspace query failed: %s", string(body))
+	}
+	var out struct {
+		Workspace string `json:"workspace"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", err
+	}
+	return out.Workspace, nil
+}
+
+// ensureWorkspace makes sure LightRAG's active workspace matches ws. It first
+// checks GET /workspace so repeated requests for the same workspace do not
+// trigger POST /workspace (which rebuilds the LightRAG instance and reloads
+// the full graph and vector stores every time).
+func (s *Server) ensureWorkspace(ws string) error {
+	if current, err := s.upstreamWorkspace(); err == nil && current == ws {
+		s.currentWorkspace = ws
+		return nil
+	}
+	_, _, err := s.applyWorkspace(ws)
+	return err
 }
 
 // applyWorkspace POSTs the workspace name to LightRAG's swap endpoint and

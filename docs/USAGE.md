@@ -193,8 +193,18 @@ Use `watch` when you manage Docker yourself and just want the watcher.
 coderag webui
 ```
 
-Opens `http://localhost:9621` in your default browser. Fails with a hint if LightRAG
-isn't running (`coderag start <dir>` first).
+The built-in LightRAG WebUI is optional and **off by default** with
+`coderag start`. `coderag webui` starts it on demand (recreating the LightRAG
+container with `LIGHTRAG_WEBUI=1` if it is running API-only) and opens
+`http://localhost:9621/webui` in your default browser. Set `LIGHTRAG_WEBUI=1`
+in the environment or repo `.env` to include the WebUI when `coderag start`
+brings services up; without it `coderag start` runs API-only and `coderag
+status` shows `WebUI: disabled`.
+
+> **Future feature:** the WebUI is the planned place to configure codeRAG
+> settings and monitor the embedding model (device/context, VRAM idle release,
+> wake latency, and embedding queue activity). Until then it is optional and
+> off by default.
 
 ## 9. coderag status
 
@@ -204,7 +214,7 @@ coderag status
 #   LightRAG API:   running
 #   MCP SSE:        running
 #   Workspace:      myproject
-#   WebUI:          http://localhost:9621
+#   WebUI:          disabled        # or http://localhost:9621/webui when enabled
 ```
 
 ## 10. coderag stop
@@ -250,11 +260,11 @@ Both forms send a fixed workspace header on every graph request and reject
 coderag scan ./MySolution
 ```
 
-**While coding (option A — watcher + WebUI):**
+**While coding (option A — watcher):**
 
 ```bash
 coderag start ./MySolution
-coderag webui          # in another terminal
+coderag webui          # optional: start the WebUI and open it in another terminal
 ```
 
 **While coding (option B — ask your agent):**

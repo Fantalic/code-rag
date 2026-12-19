@@ -72,6 +72,14 @@ load_dotenv(dotenv_path=".env", override=False)
 webui_title = os.getenv("WEBUI_TITLE")
 webui_description = os.getenv("WEBUI_DESCRIPTION")
 
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Read a boolean environment variable (0/false/no/off disable it)."""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
 # Initialize config parser
 config = configparser.ConfigParser()
 config.read("config.ini")
@@ -268,8 +276,12 @@ def check_frontend_build():
 
 
 def create_app(args):
-    # Check frontend build first
-    check_frontend_build()
+    # The WebUI is opt-in for codeRAG (LIGHTRAG_WEBUI=0 by default in compose);
+    # standalone LightRAG keeps its historical default (enabled).
+    webui_enabled = _env_flag("LIGHTRAG_WEBUI", True)
+    if webui_enabled:
+        # Check frontend build first
+        check_frontend_build()
 
     # Setup logging
     logger.setLevel(args.log_level)
@@ -859,10 +871,20 @@ def create_app(args):
         """Get the current active workspace name."""
         return {"workspace": rag_proxy.workspace}
 
-    @app.get("/")
-    async def redirect_to_webui():
-        """Redirect root path to /webui"""
-        return RedirectResponse(url="/webui")
+    if webui_enabled:
+        @app.get("/")
+        async def redirect_to_webui():
+            """Redirect root path to /webui"""
+            return RedirectResponse(url="/webui")
+    else:
+        @app.get("/")
+        async def api_only_root():
+            """API-only mode: the WebUI is disabled by default."""
+            return {
+                "service": "codeRAG",
+                "webui_enabled": False,
+                "health": "/health",
+            }
 
     @app.get("/auth-status")
     async def get_auth_status():
@@ -988,6 +1010,7 @@ def create_app(args):
                 "keyed_locks": keyed_lock_info,
                 "core_version": core_version,
                 "api_version": __api_version__,
+                "webui_enabled": webui_enabled,
                 "webui_title": webui_title,
                 "webui_description": webui_description,
             }
@@ -1024,16 +1047,19 @@ def create_app(args):
 
             return response
 
-    # Webui mount webui/index.html
-    static_dir = Path(__file__).parent / "webui"
-    static_dir.mkdir(exist_ok=True)
-    app.mount(
-        "/webui",
-        SmartStaticFiles(
-            directory=static_dir, html=True, check_dir=True
-        ),  # Use SmartStaticFiles
-        name="webui",
-    )
+    if webui_enabled:
+        # Webui mount webui/index.html
+        static_dir = Path(__file__).parent / "webui"
+        static_dir.mkdir(exist_ok=True)
+        app.mount(
+            "/webui",
+            SmartStaticFiles(
+                directory=static_dir, html=True, check_dir=True
+            ),  # Use SmartStaticFiles
+            name="webui",
+        )
+    else:
+        logger.info("WebUI disabled (set LIGHTRAG_WEBUI=1 to enable it)")
 
     return app
 

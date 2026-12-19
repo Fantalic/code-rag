@@ -27,6 +27,11 @@ services:
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-qwen3-embedding-0.6b}
       - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
       - WORKSPACE=${WORKSPACE:-}
+      # Built-in LightRAG WebUI is opt-in; coderag start runs API-only by default.
+      # Set LIGHTRAG_WEBUI=1 (or run `coderag webui`) to enable it.
+      - LIGHTRAG_WEBUI=${LIGHTRAG_WEBUI:-0}
+      # Keep glibc malloc arenas bounded; the server uses many worker threads.
+      - MALLOC_ARENA_MAX=2
       - WEBUI_TITLE=CodeRAG
       - WEBUI_DESCRIPTION=Turn your codebase into a queryable knowledge graph
       - WORKING_DIR=/app/data/rag_storage

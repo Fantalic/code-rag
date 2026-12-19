@@ -24,13 +24,18 @@ Two kinds of processes:
 
 **In Docker (long-running Python services):**
 
-- `lightrag-server` — the graph + vector store, the REST API, and the WebUI.
-- `coderag-mcp` — the 10 MCP tools over SSE.
+- `lightrag-server` — the graph + vector store, the REST API, and the optional
+  WebUI (disabled by default; `coderag webui` or `LIGHTRAG_WEBUI=1` enables it).
+- `coderag-mcp` — the 10 MCP tools over SSE (opt-in container profile; host-side
+  Python MCP on `:9622` is the default).
 
 **llama.cpp** runs on the host as the default embedding server (`llama-server` on
 `127.0.0.1:1240`, auto-started by `coderag start` / `coderag scan`) and is reached by
-LightRAG over HTTP through the OpenAI-compatible `/v1` API. **Ollama** is optional —
-the query LLM, or the embedding backend with `EMBEDDING_BACKEND=ollama`.
+LightRAG over HTTP through the OpenAI-compatible `/v1` API. It uses a 2048-token
+context sized for entity/relation embedding inputs and releases its GPU memory
+after 60 idle seconds (`--sleep-idle-seconds`), waking automatically on the next
+request. **Ollama** is optional — the query LLM, or the embedding backend with
+`EMBEDDING_BACKEND=ollama`.
 
 ## 2. Data flow: how a `.cs` file becomes graph nodes
 

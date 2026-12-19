@@ -73,3 +73,29 @@ func TestProxyHealth(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 }
+
+func TestProxySkipsSwapWhenWorkspaceAlreadyActive(t *testing.T) {
+	swaps := 0
+	s := NewServer("http://light.test")
+	s.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/workspace" && req.Method == http.MethodPost {
+			swaps++
+			return response(`{"status":"ok"}`), nil
+		}
+		if req.URL.Path == "/workspace" && req.Method == http.MethodGet {
+			return response(`{"workspace":"proj-a"}`), nil
+		}
+		return response(`{"ok":true}`), nil
+	})}
+
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/graph", nil)
+	req.Header.Set(HeaderWorkspace, "proj-a")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %q", rec.Code, rec.Body.String())
+	}
+	if swaps != 0 {
+		t.Fatalf("POST /workspace called %d times for the already-active workspace; want 0", swaps)
+	}
+}

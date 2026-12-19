@@ -67,15 +67,49 @@ func embeddingPort() int {
 }
 
 // embeddingContext returns the context window size passed to llama-server via
-// -c. Reads EMBED_CONTEXT and falls back to 32768 when unset or not a
-// positive integer.
+// -c. Reads EMBED_CONTEXT and falls back to 2048 when unset or not a positive
+// integer. Embedding requests contain entity/relation descriptions built from
+// analyser output, not whole files: the largest input measured in a real
+// workspace was ~757 tokens, so 2048 gives roughly 2x headroom without
+// reserving multi-gigabyte GPU KV memory.
 func embeddingContext() int {
 	if v := strings.TrimSpace(os.Getenv("EMBED_CONTEXT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
 	}
-	return 32768
+	return 2048
+}
+
+// embeddingSleepIdleSeconds returns how many seconds llama-server stays idle
+// before unloading the model from VRAM. Reads EMBED_SLEEP_IDLE_SECONDS and
+// defaults to 60 seconds. A value of 0 or -1 disables idle sleep. While the
+// server sleeps, /health still answers 200 and the next embedding request
+// wakes it in about a second.
+func embeddingSleepIdleSeconds() int {
+	v := strings.TrimSpace(os.Getenv("EMBED_SLEEP_IDLE_SECONDS"))
+	if v == "" {
+		return 60
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 60
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// embeddingSleepArgs returns the llama-server flags that release GPU memory
+// while the embedding server is idle. Embedding inputs are not reused across
+// requests, so the host-side prompt cache is disabled as well.
+func embeddingSleepArgs() []string {
+	args := []string{"--cache-ram", "0"}
+	if secs := embeddingSleepIdleSeconds(); secs > 0 {
+		args = append(args, "--sleep-idle-seconds", strconv.Itoa(secs))
+	}
+	return args
 }
 
 // embeddingDeviceArgs returns the llama-server flags that choose the compute
@@ -224,7 +258,7 @@ func ensureLlamaEmbedding(ctx context.Context) error {
 
 	// llama-server args: model, listen address, embedding mode with last-token
 	// pooling (matches Qwen3-Embedding), the public model alias, context size,
-	// and the chosen compute device.
+	// the chosen compute device, and idle VRAM release settings.
 	args := []string{
 		"--model", model,
 		"--port", strconv.Itoa(port),
@@ -235,6 +269,7 @@ func ensureLlamaEmbedding(ctx context.Context) error {
 		"-c", strconv.Itoa(embeddingContext()),
 	}
 	args = append(args, embeddingDeviceArgs()...)
+	args = append(args, embeddingSleepArgs()...)
 
 	cmd := exec.Command(exe, args...)
 	cmd.Stdout = logFile

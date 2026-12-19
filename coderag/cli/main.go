@@ -172,7 +172,7 @@ func main() {
 			},
 			{
 				Name:   "webui",
-				Usage:  "Open WebUI in browser",
+				Usage:  "Start the optional LightRAG WebUI and open it in browser",
 				Action: webuiCmd,
 			},
 			{
@@ -398,31 +398,62 @@ func tailFile(path string, maxBytes int64) string {
 
 // lightRAGWorkspace returns the workspace reported by a healthy LightRAG
 // server and whether the server responded successfully at all.
-func lightRAGWorkspace(ctx context.Context) (string, bool) {
+// webuiRequested reports whether the built-in LightRAG WebUI should be enabled
+// when `coderag start` brings services up. It is off by default; set
+// LIGHTRAG_WEBUI=1/true/yes/on (environment or repo .env) to turn it on.
+func webuiRequested() bool {
+	loadRepoEnvFile()
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTRAG_WEBUI"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// lightRAGHealth probes LightRAG's /health and returns the active workspace,
+// whether the built-in WebUI is enabled, and whether the server is reachable.
+func lightRAGHealth(ctx context.Context) (workspace string, webui bool, healthy bool) {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost:9621/health", nil)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", false
+		return "", false, false
 	}
 	var health struct {
+		WebUIEnabled bool `json:"webui_enabled"`
 		Configuration struct {
 			Workspace string `json:"workspace"`
 		} `json:"configuration"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&health) != nil {
-		return "", false
+		return "", false, false
 	}
-	return health.Configuration.Workspace, true
+	return health.Configuration.Workspace, health.WebUIEnabled, true
+}
+
+// lightRAGWorkspace keeps the older two-value probe used by callers that only
+// need to know whether the server is healthy.
+func lightRAGWorkspace(ctx context.Context) (string, bool) {
+	ws, _, ok := lightRAGHealth(ctx)
+	return ws, ok
 }
 
 func ensureLightRAG(ctx context.Context, workspace string) error {
+	return ensureLightRAGMode(ctx, workspace, webuiRequested(), false)
+}
+
+// ensureLightRAGMode ensures the embedding server, workspace proxy and
+// LightRAG container are running. wantWebUI selects the WebUI mode when the
+// container is started; enforceWebUI recreates a healthy container whose mode
+// differs (used by `coderag start` and `coderag webui`). Other callers such as
+// `coderag mcp` leave a healthy container alone.
+func ensureLightRAGMode(ctx context.Context, workspace string, wantWebUI, enforceWebUI bool) error {
 	// Keep the embedding endpoint alive even if LightRAG is already running;
 	// scans/query fail with worker timeouts when the embedder is down.
 	if err := ensureLlamaEmbedding(ctx); err != nil {
@@ -433,15 +464,25 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 		return fmt.Errorf("ensure workspace proxy: %w", err)
 	}
 
-	active, healthy := lightRAGWorkspace(ctx)
-	if healthy {
+	active, currentWebUI, healthy := lightRAGHealth(ctx)
+	if healthy && (!enforceWebUI || currentWebUI == wantWebUI) {
 		if !quietMode {
 			log.Printf("LightRAG is healthy (workspace: '%s')", active)
 		}
 		return nil
 	}
+	if healthy && enforceWebUI && currentWebUI != wantWebUI {
+		if !quietMode {
+			if wantWebUI {
+				log.Printf("Restarting LightRAG to enable the WebUI...")
+			} else {
+				log.Printf("Restarting LightRAG to disable the WebUI...")
+			}
+		}
+	}
 
-	// Server is not reachable: start the containers, then wait for health.
+	// Server is not reachable (or needs a WebUI mode change): start/recreate
+	// the containers, then wait for health.
 	composeFile := findComposeFile()
 	if composeFile == "" {
 		return fmt.Errorf("docker-compose.yml not found; run coderag from the codeRAG repo root or set CODERAG_COMPOSE=<path>")
@@ -451,8 +492,12 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 		log.Printf("Starting Docker services with workspace '%s'...", workspace)
 	}
 
+	webuiEnv := "LIGHTRAG_WEBUI=0"
+	if wantWebUI {
+		webuiEnv = "LIGHTRAG_WEBUI=1"
+	}
 	upCmd := composeCmd(ctx, "-f", composeFile, "up", "-d")
-	upCmd.Env = append(os.Environ(), append([]string{"WORKSPACE=" + workspace}, embeddingComposeEnv()...)...)
+	upCmd.Env = append(os.Environ(), append([]string{"WORKSPACE=" + workspace, webuiEnv}, embeddingComposeEnv()...)...)
 	if err := upCmd.Run(); err != nil {
 		return fmt.Errorf("docker compose failed: %w", err)
 	}
@@ -476,7 +521,7 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 			}
 			return fmt.Errorf("timeout waiting for LightRAG at http://localhost:9621/health")
 		case <-ticker.C:
-			if _, ok := lightRAGWorkspace(ctx); ok {
+			if _, webui, ok := lightRAGHealth(ctx); ok && webui == wantWebUI {
 				if !quietMode {
 					s.Stop()
 					log.Print("LightRAG is healthy")
@@ -749,7 +794,7 @@ func startCmd(c *cli.Context) error {
 		ws = "coderag"
 	}
 	ctx := context.Background()
-	if err := ensureLightRAG(ctx, ws); err != nil {
+	if err := ensureLightRAGMode(ctx, ws, webuiRequested(), true); err != nil {
 		return fmt.Errorf("failed to start LightRAG: %w", err)
 	}
 	if err := ensureProxy(ctx); err != nil {
@@ -764,7 +809,11 @@ func startCmd(c *cli.Context) error {
 	if !quietMode {
 		log.Printf("Services ready (bootstrap workspace: '%s')", ws)
 		log.Printf("Workspace proxy: http://%s", proxyAddr)
-		log.Printf("WebUI: http://localhost:9621")
+		if webuiRequested() {
+			log.Printf("WebUI: http://localhost:9621/webui")
+		} else {
+			log.Printf("WebUI: disabled (run 'coderag webui' or set LIGHTRAG_WEBUI=1)")
+		}
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -777,17 +826,15 @@ func startCmd(c *cli.Context) error {
 }
 
 func webuiCmd(c *cli.Context) error {
-	req, err := http.Get("http://localhost:9621/health")
-	if err != nil || req.StatusCode >= 400 {
-		if req != nil {
-			req.Body.Close()
-		}
-		return fmt.Errorf("LightRAG not running. Run 'coderag start <dir>' first.")
+	// Start the optional LightRAG WebUI on demand: this enables the WebUI
+	// (recreating the LightRAG container if it was running API-only) and then
+	// opens the browser.
+	if err := ensureLightRAGMode(context.Background(), "coderag", true, true); err != nil {
+		return fmt.Errorf("start WebUI: %w", err)
 	}
-	req.Body.Close()
-
-	log.Print("Opening http://localhost:9621 in browser...")
-	return openBrowser("http://localhost:9621")
+	url := "http://localhost:9621/webui"
+	log.Printf("Opening %s in browser...", url)
+	return openBrowser(url)
 }
 
 func openBrowser(url string) error {
@@ -892,6 +939,7 @@ func statusCmd(c *cli.Context) error {
 	client := crud.NewConfig()
 	lightragStatus := "not running"
 	workspace := "-"
+	webuiStatus := "not running"
 
 	req, err := http.NewRequest("GET", client.BaseURL+"/health", nil)
 	if err == nil {
@@ -903,12 +951,18 @@ func statusCmd(c *cli.Context) error {
 			defer resp.Body.Close()
 			if resp.StatusCode < 400 {
 				var health struct {
+					WebUIEnabled bool `json:"webui_enabled"`
 					Configuration struct {
 						Workspace string `json:"workspace"`
 					} `json:"configuration"`
 				}
 				if json.NewDecoder(resp.Body).Decode(&health) == nil {
 					workspace = health.Configuration.Workspace
+					if health.WebUIEnabled {
+						webuiStatus = "http://localhost:9621/webui"
+					} else {
+						webuiStatus = "disabled"
+					}
 				}
 				lightragStatus = "running"
 			} else {
@@ -930,7 +984,7 @@ func statusCmd(c *cli.Context) error {
 	fmt.Printf("  %-20s %s\n", "LightRAG API:", lightragStatus)
 	fmt.Printf("  %-20s %s\n", "MCP SSE:", mcpStatus)
 	fmt.Printf("  %-20s %s\n", "Workspace:", workspace)
-	fmt.Printf("  %-20s http://localhost:9621\n", "WebUI:")
+	fmt.Printf("  %-20s %s\n", "WebUI:", webuiStatus)
 
 	return nil
 }
