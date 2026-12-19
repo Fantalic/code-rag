@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -29,10 +31,12 @@ func (c *Config) httpClient() *http.Client {
 }
 
 func NewConfig() *Config {
+	// Every request must go through the workspace proxy so the
+	// X-Coderag-Workspace header is honored. LIGHTRAG_URL is only the proxy's
+	// upstream target (and the proxy's own health URL), so it is ignored here:
+	// talking to LightRAG directly would hit whichever workspace happens to be
+	// active and corrupt other workspaces.
 	url := os.Getenv("CODERAG_PROXY_URL")
-	if url == "" {
-		url = os.Getenv("LIGHTRAG_URL")
-	}
 	if url == "" {
 		url = "http://127.0.0.1:9623"
 	}
@@ -449,16 +453,33 @@ func (c *Config) GetEntitiesByFilePath(filePath string) ([]string, error) {
 		return nil, err
 	}
 
+	target := filepath.Clean(filePath)
 	var entityNames []string
 	for _, node := range nodes {
 		props, ok := node["properties"].(map[string]any)
 		if !ok {
 			continue
 		}
-		if fp, ok := props["file_path"].(string); ok && fp == filePath {
-			if name, ok := props["entity_name"].(string); ok && name != "" {
-				entityNames = append(entityNames, name)
-			}
+		fp, ok := props["file_path"].(string)
+		if !ok {
+			continue
+		}
+		// Compare cleaned paths case-insensitively so Windows-style path casing
+		// differences do not hide a file's entities.
+		if !strings.EqualFold(filepath.Clean(fp), target) {
+			continue
+		}
+		// LightRAG /graphs nodes expose the entity name as top-level "id";
+		// fall back to props["entity_name"] / props["entity_id"] for older data.
+		name, _ := node["id"].(string)
+		if name == "" {
+			name, _ = props["entity_name"].(string)
+		}
+		if name == "" {
+			name, _ = props["entity_id"].(string)
+		}
+		if name != "" {
+			entityNames = append(entityNames, name)
 		}
 	}
 	return entityNames, nil

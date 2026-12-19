@@ -83,8 +83,10 @@ func TestNewConfig(t *testing.T) {
 		t.Setenv("CODERAG_PROXY_URL", "")
 		t.Setenv("LIGHTRAG_URL", "http://example.com:9999")
 		c := NewConfig()
-		if c.BaseURL != "http://example.com:9999" {
-			t.Fatalf("expected http://example.com:9999, got %s", c.BaseURL)
+		// LIGHTRAG_URL is only the proxy's upstream target and must be ignored;
+		// requests always go through the workspace proxy so the workspace stays scoped.
+		if c.BaseURL != "http://127.0.0.1:9623" {
+			t.Fatalf("expected default http://127.0.0.1:9623 (LIGHTRAG_URL ignored), got %s", c.BaseURL)
 		}
 	})
 
@@ -846,9 +848,9 @@ func TestGetEntitiesByFilePath(t *testing.T) {
 		c := testCfg(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			okResponse(w, GraphResponse{
 				Nodes: []map[string]any{
-					{"properties": map[string]any{"entity_name": "E1", "file_path": "/src/a.go"}},
-					{"properties": map[string]any{"entity_name": "E2", "file_path": "/src/b.go"}},
-					{"properties": map[string]any{"entity_name": "E3", "file_path": "/src/a.go"}},
+					{"id": "E1", "properties": map[string]any{"file_path": "/src/a.go"}},
+					{"id": "E2", "properties": map[string]any{"file_path": "/src/b.go"}},
+					{"id": "E3", "properties": map[string]any{"file_path": "/src/a.go"}},
 				},
 			})
 		}))

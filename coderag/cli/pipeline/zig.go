@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/coderag/crud"
 	"github.com/coderag/diff"
@@ -24,52 +25,37 @@ import (
 // for a build.zig (treated as the project root) and feed the
 // directory to the analyser.
 
-func runZigPipeline(filePath string, client *crud.Config, results []AnalyserResult) error {
+// zigProjectLocks serialises analyser+apply work per Zig project directory
+// (watcher workers and scans can otherwise run concurrent full-project
+// analyses that clobber each other's temp output and entity diffs).
+var zigProjectLocks sync.Map // map[string]*sync.Mutex
+
+// lockZigProject acquires the per-project mutex and returns a func that
+// unlocks it. Keys are made absolute so relative path variants serialise.
+func lockZigProject(projectDir string) func() {
+	key, err := filepath.Abs(projectDir)
+	if err != nil {
+		key = filepath.Clean(projectDir)
+	}
+	actual, _ := zigProjectLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := actual.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// runZigPipelineWithResultsImpl holds the analyser-run and apply logic shared
+// by the Zig pipeline entry points. Callers must already hold the project lock
+// (lockZigProject) so concurrent runs for the same project cannot overlap.
+func runZigPipelineWithResultsImpl(filePath string, client *crud.Config, results []AnalyserResult) error {
 	projectDir := findZigProjectDir(filePath)
 	if projectDir == "" {
 		return fmt.Errorf("no Zig project root found for %s", filePath)
 	}
 
-	if results == nil {
-		var err error
-		results, err = RunZigAnalyser(projectDir, "")
-		if err != nil {
-			return fmt.Errorf("Zig analyser failed: %w", err)
-		}
-	}
-
+	// Callers such as the new-file watcher pass no pre-computed results.
+	// Run the analyser here so a newly created Zig file is indexed instead
+	// of failing with "no analyser results".
 	if len(results) == 0 {
-		return fmt.Errorf("Zig analyser produced no output for %s", projectDir)
-	}
-
-	return applyZigResults(filePath, client, results)
-}
-
-func runZigPipelineWithResults(filePath string, client *crud.Config, results []AnalyserResult) error {
-	projectDir := findZigProjectDir(filePath)
-	if projectDir == "" {
-		return fmt.Errorf("no Zig project root found for %s", filePath)
-	}
-
-	if len(results) == 0 {
-		return fmt.Errorf("no analyser results for %s", projectDir)
-	}
-
-	return applyZigResults(filePath, client, results)
-}
-
-func runZigPipelineModified(filePath string, client *crud.Config, results []AnalyserResult) error {
-	log.Printf("Modified Zig file detected: %s, refreshing entities", filePath)
-
-	if err := client.DeleteEntitiesByFilePath(filePath); err != nil {
-		log.Printf("Warning: failed to delete old entities for %s: %v", filePath, err)
-	}
-
-	if len(results) == 0 {
-		projectDir := findZigProjectDir(filePath)
-		if projectDir == "" {
-			return fmt.Errorf("no Zig project root found for %s", filePath)
-		}
 		var err error
 		results, err = RunZigAnalyser(projectDir, "")
 		if err != nil {
@@ -80,16 +66,58 @@ func runZigPipelineModified(filePath string, client *crud.Config, results []Anal
 		}
 	}
 
-	return runZigPipelineWithResults(filePath, client, results)
+	return applyZigResults(filePath, client, results)
+}
+
+func runZigPipeline(filePath string, client *crud.Config, results []AnalyserResult) error {
+	projectDir := findZigProjectDir(filePath)
+	if projectDir == "" {
+		return fmt.Errorf("no Zig project root found for %s", filePath)
+	}
+	defer lockZigProject(projectDir)()
+
+	return runZigPipelineWithResultsImpl(filePath, client, results)
+}
+
+func runZigPipelineWithResults(filePath string, client *crud.Config, results []AnalyserResult) error {
+	projectDir := findZigProjectDir(filePath)
+	if projectDir == "" {
+		return fmt.Errorf("no Zig project root found for %s", filePath)
+	}
+	defer lockZigProject(projectDir)()
+
+	return runZigPipelineWithResultsImpl(filePath, client, results)
+}
+
+func runZigPipelineModified(filePath string, client *crud.Config, results []AnalyserResult) error {
+	projectDir := findZigProjectDir(filePath)
+	if projectDir == "" {
+		return fmt.Errorf("no Zig project root found for %s", filePath)
+	}
+	defer lockZigProject(projectDir)()
+
+	log.Printf("Modified Zig file detected: %s, refreshing entities", filePath)
+
+	// No DeleteEntitiesByFilePath pre-clear here: the full-project analyser
+	// output plus the scoped diff in applyZigResultsCounted already
+	// creates/updates/deletes correctly for the project, and deleting by file
+	// beforehand races with other refreshes and loses entities.
+	return runZigPipelineWithResultsImpl(filePath, client, results)
 }
 
 // applyZigResults pushes the analyser output into the LightRAG graph
-// using the same entity/relation diff flow as the C# path. Used by
-// the per-file watcher path (runZigPipelineModified does the
-// DeleteEntitiesByFilePath pre-clear; this function then diffs the
-// fresh analyser output against the remaining graph).
+// using the same entity/relation diff flow as the C# path. The scoped
+// diff creates/updates/deletes entities for the project; no per-file
+// pre-clear is needed.
 func applyZigResults(filePath string, client *crud.Config, results []AnalyserResult) error {
-	_, _, _, _, _, _, err := applyZigResultsCounted(filePath, client, results)
+	// Scope the diff to the Zig project that owns this file. Without this,
+	// a multi-project workspace would diff against every other project's
+	// entities and delete them.
+	scopeDir := findZigProjectDir(filePath)
+	if scopeDir == "" {
+		scopeDir = filepath.Dir(filePath)
+	}
+	_, _, _, _, _, _, err := applyZigResultsCounted(filePath, scopeDir, client, results)
 	return err
 }
 
@@ -97,14 +125,37 @@ func applyZigResults(filePath string, client *crud.Config, results []AnalyserRes
 // `coderag scan`. The diff catches any entities missing from the
 // new result set as ActionDelete, so no per-file pre-clear is needed.
 func ApplyZigScanResults(client *crud.Config, projectDir string, results []AnalyserResult) error {
-	_, _, _, _, _, _, err := applyZigResultsCounted(projectDir, client, results)
+	defer lockZigProject(projectDir)()
+	// projectDir is the scan root: a single project dir for a normal scan,
+	// or the workspace inputDir for a multi-root scan. Either way it is the
+	// scope of what this scan is allowed to delete.
+	_, _, _, _, _, _, err := applyZigResultsCounted(projectDir, projectDir, client, results)
+	return err
+}
+
+// RefreshZigProject re-analyses one whole Zig project and applies the scoped
+// diff to the graph. Used by the watcher when one or more files in the project
+// changed.
+func RefreshZigProject(projectDir string, client *crud.Config) error {
+	defer lockZigProject(projectDir)()
+	results, err := RunZigAnalyser(projectDir, "")
+	if err != nil {
+		return fmt.Errorf("Zig analyser failed: %w", err)
+	}
+	if len(results) == 0 {
+		return fmt.Errorf("Zig analyser produced no output for %s", projectDir)
+	}
+	_, _, _, _, _, _, err = applyZigResultsCounted(projectDir, projectDir, client, results)
 	return err
 }
 
 // applyZigResultsCounted is the shared body for both the per-file
-// watcher path and the full-project scan path. Returns the entity
-// and relation create/update/delete counts.
-func applyZigResultsCounted(filePath string, client *crud.Config, results []AnalyserResult) (createdEntities, updatedEntities, deletedEntities, createdRels, updatedRels, deletedRels int, err error) {
+// watcher path and the full-project scan path. scopeDir bounds the
+// diff: only existing entities/relations whose path is inside scopeDir
+// are compared against the new results, so sibling projects in the same
+// workspace graph are left untouched. Returns the entity and relation
+// create/update/delete counts.
+func applyZigResultsCounted(filePath, scopeDir string, client *crud.Config, results []AnalyserResult) (createdEntities, updatedEntities, deletedEntities, createdRels, updatedRels, deletedRels int, err error) {
 	applyCSharpResultsMu.Lock()
 	defer applyCSharpResultsMu.Unlock()
 
@@ -131,6 +182,14 @@ func applyZigResultsCounted(filePath string, client *crud.Config, results []Anal
 	}
 
 	oldEntityMap := entitySliceToMap(currentEntities)
+	// Drop entities outside scopeDir before diffing: they belong to other
+	// projects in the same workspace graph and must not be seen as deleted
+	// just because this analyser run did not emit them.
+	for name, props := range oldEntityMap {
+		if !pathWithinScope(getString(props, "file_path"), scopeDir) {
+			delete(oldEntityMap, name)
+		}
+	}
 	newEntityMap := parserEntitiesToMap(entities)
 
 	entityActions := diff.DiffEntities(oldEntityMap, newEntityMap)
@@ -168,7 +227,29 @@ func applyZigResultsCounted(filePath string, client *crud.Config, results []Anal
 		}
 	}
 
+	// Relations in the graph only carry the sidecar source_id (e.g.
+	// "src__renderer.zig.txt"), not a full file_path. Collect the source_ids
+	// owned by in-scope entities so their relations stay in scope while
+	// relations from other Zig projects remain untouched.
+	scopeSourceIDs := make(map[string]bool)
+	for _, props := range oldEntityMap {
+		if sid := getString(props, "source_id"); sid != "" {
+			scopeSourceIDs[sid] = true
+		}
+	}
+
 	oldRelMap := loadCurrentRelations(client)
+	// Same scope guard for relations. Keep an edge when its path fields or
+	// its sidecar source_id belong to this project scope.
+	for key, rel := range oldRelMap {
+		sid := getString(rel, "source_id")
+		if pathWithinScope(getString(rel, "file_path"), scopeDir) ||
+			pathWithinScope(sid, scopeDir) ||
+			scopeSourceIDs[sid] {
+			continue
+		}
+		delete(oldRelMap, key)
+	}
 	newRelMap := parserRelationsToMap(relations)
 	relActions := diff.DiffRelations(oldRelMap, newRelMap)
 
@@ -248,6 +329,28 @@ func applyZigResultsCounted(filePath string, client *crud.Config, results []Anal
 		len(relations), createdRels, deletedRels, updatedRels)
 
 	return
+}
+
+// pathWithinScope reports whether path lies inside the project/workspace
+// scope directory. Both sides are made absolute so relative/forward-vs-
+// backslash path variants compare correctly.
+func pathWithinScope(path, scope string) bool {
+	if path == "" || scope == "" {
+		return false
+	}
+	absPath, err1 := filepath.Abs(path)
+	absScope, err2 := filepath.Abs(scope)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absScope, absPath)
+	if err != nil {
+		return false
+	}
+	// rel == "." means path is the scope dir itself; otherwise the path
+	// must descend into scope (rel starting with ".." means a sibling or
+	// parent directory, e.g. ../zig2 must not count as inside zig).
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // RunZigAnalyser shells out to zig_analyser.exe with the project dir.

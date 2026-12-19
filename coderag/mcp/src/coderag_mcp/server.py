@@ -269,7 +269,7 @@ async def get_knowledge_graph(
     page: int = 1,
     per_page: int = 100,
 ) -> dict:
-    """Overview of the codebase graph. `view="summary"` (default) returns counts only (nodes/edges by type, files indexed) — start here to size up the codebase. `view="graph"` returns one page of nodes+edges. `max_depth` 1=top-level types, 2=+members, 3=all. See `coderag --agent-help`.
+    """Overview of the codebase graph. `view="summary"` (default) always reports full-graph counts (total nodes/edges, nodes by type, edges by keyword, files indexed) — start here to size up the codebase. `view="graph"` returns one page of nodes+edges. `max_depth` only affects `view="graph"` (1=top-level types, 2=+members, 3=all); summary always counts the full graph. See `coderag --agent-help`.
 
     `page`/`per_page` (1-based, default 100) provide uniform pagination.
     Legacy `limit`/`offset` are still accepted: if either differs from its
@@ -306,19 +306,16 @@ async def get_knowledge_graph(
 
     client = _client_for(ctx)
     try:
-        graph = await client.get_knowledge_graph(max_depth=depth)
         if view_norm == "summary":
-            # files_indexed should count every source file with any
-            # entity, not just the depth-visible types, so fetch the
-            # unfiltered graph for that tally.
+            # Summary is a coverage view: always count the full graph, not the
+            # depth-filtered slice (which hides functions/fields/relations).
             full = await client.get_knowledge_graph(max_depth=3)
-            summary = client.summarize_graph(
-                graph, max_depth=depth, all_nodes=full.nodes
-            )
+            summary = client.summarize_graph(full, max_depth=3)
             data = _serialize(summary)
             _, meta = paginate(range(data["total_nodes"]), page, per_page)
             data["pagination"] = meta
             return data
+        graph = await client.get_knowledge_graph(max_depth=depth)
         result = client.paginate_graph(
             graph, max_depth=depth, offset=offset, limit=limit
         )

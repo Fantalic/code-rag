@@ -40,6 +40,7 @@ func NewRelationAction(kind ActionKind, source, target, keywords string, data ma
 
 var ignoredKeys = map[string]bool{
 	"created_at": true,
+	"updated_at": true,
 	"entity_id":  true,
 	"src_id":     true,
 	"tgt_id":     true,

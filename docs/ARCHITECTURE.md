@@ -81,12 +81,35 @@ same contract in a browser, with no workspace selector.
 
 ## 4. Change detection
 
-Three signals keep the graph accurate:
+Signals that keep the graph accurate:
 
-1. **Initial sync (startup)** — git-based: files that differ from `HEAD`, plus deleted
-   files.
-2. **fsnotify** — real-time create/write/remove/rename events.
-3. **Git poll (30 s)** — catches branch switches and anything fsnotify missed.
+1. **Initial sync (startup)** — git-based: files that differ from `HEAD` (including
+   untracked files and files inside git submodules), plus deleted files. Zig files are
+   coalesced per project into one debounced `zig-refresh`; the watcher ignores
+   `.git`, `.zig-cache`, `zig-pkg`, `zig-out`, `node_modules`, `.coderag`.
+2. **fsnotify** — real-time create/write/remove/rename events. Zig events are debounced
+   per project (one analyser run + scoped diff under a per-project mutex), and never
+   call `DELETE /documents` on deletion (that wipes a whole workspace).
+3. **Git branch watcher (350 ms)** — detects source branch/HEAD switches. On switch it
+   pauses fsnotify, waits for the checkout to settle, checks out the target branch's
+   snapshot from the hidden graph repo, imports it into the active workspace, refreshes
+   only the current working tree (Zig project diff), and commits the reconciled state.
+   Only the active (checked-out) branch is ever analysed; inactive branches are never
+   scanned in the background.
+
+### Versioned graph (graphvcs)
+
+Every successful scan/update commits a canonical snapshot to a hidden per-project git
+repo at `~/.coderag/graphs/<project-id>/`:
+
+- `graph/entities.jsonl`, `graph/relations.jsonl` — one sorted record per line
+  (metadata only; vectors are rebuilt on import).
+- `manifest.json` — format version, workspace, project path, source branch/commit,
+  dirty flag, counts, timestamp.
+- Graph branches mirror source branches; each commit adds
+  `refs/coderag/sources/<source-sha>` so a branch switch can restore the matching graph
+  version. Switching to a branch without a graph version forks the branch from the
+  current graph HEAD and lets the working-tree diff populate it.
 
 Deletions **cascade**: removing a file queries the graph for entities in that file,
 finds every file whose entities referenced them, re-analyses those files, and then

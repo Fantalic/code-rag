@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -295,7 +296,8 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	}
 
 	// MCP not reachable — launch the host-side Python MCP server detached.
-	// It serves all sessions and contacts LightRAG over HTTP at localhost:9621.
+	// It serves all sessions and must go through the workspace proxy (:9623) so
+	// the X-Coderag-Workspace session header is applied.
 	if err := settings.EnsureRuntimeDirs(); err != nil {
 		return fmt.Errorf("ensure runtime dirs: %w", err)
 	}
@@ -311,7 +313,7 @@ func ensureMCP(ctx context.Context, workspace string) error {
 	}
 	cmd := exec.Command(interp, "-m", "coderag_mcp.sse_server")
 	cmd.Env = append(os.Environ(),
-		"LIGHTRAG_URL=http://localhost:9621",
+		"LIGHTRAG_URL=http://127.0.0.1:9623",
 		"MCP_HOST=127.0.0.1",
 		"MCP_PORT=9622",
 	)
@@ -425,6 +427,10 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 	// scans/query fail with worker timeouts when the embedder is down.
 	if err := ensureLlamaEmbedding(ctx); err != nil {
 		return fmt.Errorf("ensure llama.cpp embedding server: %w", err)
+	}
+	// The workspace proxy must be up before any workspace-scoped call.
+	if err := ensureProxy(ctx); err != nil {
+		return fmt.Errorf("ensure workspace proxy: %w", err)
 	}
 
 	active, healthy := lightRAGWorkspace(ctx)
@@ -805,7 +811,12 @@ func watchCmd(c *cli.Context) error {
 		return fmt.Errorf("directory not found: %s", inputDir)
 	}
 
-	lightragURL := c.String("url")
+	// Workspace-scoped requests must go through the workspace proxy so the
+	// X-Coderag-Workspace header is applied. The legacy --url flag stays defined
+	// for compatibility but is no longer used as the watcher base URL.
+	if err := ensureProxy(context.Background()); err != nil {
+		return err
+	}
 
 	debounce, _ := strconv.ParseFloat(c.String("debounce"), 64)
 	if debounce <= 0 {
@@ -821,15 +832,17 @@ func watchCmd(c *cli.Context) error {
 		InputDir:     inputDir,
 		DebounceSecs: debounce,
 		MaxWorkers:   workers,
-		UseGit:       true,
+		// fsnotify detects untracked new files and submodule changes at once;
+		// git polling only sees tracked files in the parent repo.
+		UseGit: false,
 		LightRAGConfig: &crud.Config{
-			BaseURL: lightragURL,
+			BaseURL: "http://127.0.0.1:9623",
 			Timeout: 30 * time.Second,
 		},
 	}
 
 	// Status reporter for the whole watch session (WebUI Scan tab live view)
-	rep := status.New(lightragURL)
+	rep := status.New("http://127.0.0.1:9623")
 	defer rep.Close()
 	restoreRep := status.SetDefault(rep)
 	defer restoreRep()
@@ -838,10 +851,17 @@ func watchCmd(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	pushProjectStart(inputDir, wsName, "csharp", lightragURL)
+	pushProjectStart(inputDir, wsName, "csharp", "http://127.0.0.1:9623")
 
 	// Scope watcher requests to this workspace without changing global state.
 	cfg.LightRAGConfig.Workspace = wsName
+
+	// Branch-switch coordination: the branch watcher pauses event processing
+	// while it imports the target branch's graph and refreshes the tree.
+	var paused atomic.Bool
+	done := make(chan struct{})
+	cfg.IsPaused = paused.Load
+	cfg.OnSynced = func() { syncGraphSnapshot(inputDir, wsName) }
 
 	w, err := watcher.NewWatcher(cfg)
 	if err != nil {
@@ -850,6 +870,7 @@ func watchCmd(c *cli.Context) error {
 	if err := w.Start(); err != nil {
 		return fmt.Errorf("start watcher: %w", err)
 	}
+	go watchGitBranchChanges(done, inputDir, wsName, &paused)
 
 	if !quietMode {
 		log.Printf("Watching %s (press Ctrl+C to stop)", inputDir)
@@ -863,6 +884,7 @@ func watchCmd(c *cli.Context) error {
 	}
 
 	w.Stop()
+	close(done)
 	return nil
 }
 
@@ -1077,20 +1099,28 @@ func mcpCmd(c *cli.Context) error {
 		return fmt.Errorf("failed to ensure MCP services: %w", err)
 	}
 
-	go startWatchdogBackground(inputDir)
+	go startWatchdogBackground(inputDir, ws)
 
 	log.Print("Connecting to MCP SSE bridge...")
 	return runSSEBridge(ctx, ws)
 }
 
-func startWatchdogBackground(inputDir string) {
+func startWatchdogBackground(inputDir, workspace string) {
+	// Branch-switch coordination: the branch watcher pauses event processing
+	// while it imports the target branch's graph and refreshes the tree.
+	var paused atomic.Bool
 	cfg := &watcher.Config{
-		InputDir:       inputDir,
-		DebounceSecs:   0.5,
-		MaxWorkers:     4,
-		UseGit:         true,
+		InputDir:     inputDir,
+		DebounceSecs: 0.5,
+		MaxWorkers:   4,
+		// fsnotify detects untracked new files and submodule changes at once;
+		// git polling only sees tracked files in the parent repo.
+		UseGit:         false,
 		LightRAGConfig: crud.NewConfig(),
+		IsPaused:       paused.Load,
+		OnSynced:       func() { syncGraphSnapshot(inputDir, workspace) },
 	}
+	cfg.LightRAGConfig.Workspace = workspace
 
 	w, err := watcher.NewWatcher(cfg)
 	if err != nil {
@@ -1102,9 +1132,10 @@ func startWatchdogBackground(inputDir string) {
 
 	if err := w.Start(); err != nil {
 		log.Printf("Watchdog: stopped with error: %v", err)
-	} else {
-		log.Printf("Watchdog: stopped")
+		return
 	}
+	go watchGitBranchChanges(nil, inputDir, workspace, &paused)
+	log.Printf("Watchdog: stopped")
 }
 
 func projectName(inputDir string) string {

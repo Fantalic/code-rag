@@ -567,30 +567,25 @@ class LightRAGClient:
         max_depth: int,
         all_nodes: Optional[list[dict[str, Any]]] = None,
     ) -> "GraphSummaryResponse":
-        """Counts-first view of a (already depth-filtered) graph.
+        """Counts-first view of a graph.
 
-        Lets agents size up the codebase without receiving every node.
-        `all_nodes` (the unfiltered node list) is used when available so
-        `files_indexed` reflects every source file with any entity, not
-        just the depth-visible ones.
+        Lets agents size up the codebase without receiving every node. Counts
+        reflect the passed `graph` — pass the full graph for full-graph totals.
+        `all_nodes` is only needed when the caller passed a depth-filtered
+        `graph`; when provided it supplies the node list counted for
+        `nodes_by_type`, `total_nodes`, and `files_indexed`, while edge counts
+        still follow the visible nodes of `graph`.
         """
+        counted_nodes = all_nodes if all_nodes is not None else graph.nodes
         nodes_by_type: dict[str, int] = {}
         files_indexed: set[str] = set()
-        for node in (all_nodes if all_nodes is not None else graph.nodes):
+        for node in counted_nodes:
             props = node.get("properties") or {}
             ntype = props.get("entity_type") or "UNKNOWN"
-            # Node counts stay scoped to the depth-filtered graph; only
-            # the file tally runs over the full set.
-            if all_nodes is None:
-                nodes_by_type[ntype] = nodes_by_type.get(ntype, 0) + 1
+            nodes_by_type[ntype] = nodes_by_type.get(ntype, 0) + 1
             fp = node.get("file_path") or props.get("file_path", "")
             if fp:
                 files_indexed.add(fp)
-        if all_nodes is not None:
-            for node in graph.nodes:
-                props = node.get("properties") or {}
-                ntype = props.get("entity_type") or "UNKNOWN"
-                nodes_by_type[ntype] = nodes_by_type.get(ntype, 0) + 1
 
         edges_by_keyword: dict[str, int] = {}
         visible = {n.get("id") or n.get("name", "") for n in graph.nodes}
@@ -611,7 +606,7 @@ class LightRAGClient:
         return GraphSummaryResponse(
             mode="summary",
             max_depth=max_depth,
-            total_nodes=len(graph.nodes),
+            total_nodes=len(counted_nodes),
             total_edges=edge_count,
             nodes_by_type=dict(sorted(nodes_by_type.items())),
             edges_by_keyword=top_keywords,

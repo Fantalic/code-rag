@@ -25,6 +25,12 @@ type Config struct {
 	MaxWorkers     int
 	LightRAGConfig *crud.Config
 	UseGit         bool
+	// IsPaused lets the owner drop incoming events during a branch switch
+	// (the owner performs a full refresh after the checkout settles).
+	IsPaused func() bool
+	// OnSynced is called after a graph update has been applied so the owner
+	// can persist a graph snapshot/commit.
+	OnSynced func()
 }
 
 type Event struct {
@@ -71,6 +77,10 @@ type Watcher struct {
 	wg           sync.WaitGroup
 	solutionLock sync.Mutex
 	solutions    map[string]chan struct{}
+	// zigMu guards zigTimers, which coalesces rapid .zig file events into one
+	// serialized project refresh per Zig project directory.
+	zigMu     sync.Mutex
+	zigTimers map[string]*time.Timer
 }
 
 func NewWatcher(cfg *Config) (*Watcher, error) {
@@ -90,6 +100,7 @@ func NewWatcher(cfg *Config) (*Watcher, error) {
 		stopEvent:  make(chan struct{}),
 		fileHashes: make(map[string]string),
 		solutions:  make(map[string]chan struct{}),
+		zigTimers:  make(map[string]*time.Timer),
 	}, nil
 }
 
@@ -109,12 +120,17 @@ func (w *Watcher) Start() error {
 		}
 		w.watcher = watcher
 
-		if err := filepath.Walk(w.config.InputDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
+		root := filepath.Clean(w.config.InputDir)
+		if err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
 				return nil
 			}
-			if !info.IsDir() {
+			if !d.IsDir() {
 				return nil
+			}
+			// Prune cache/VCS/dependency directories, but never the root itself.
+			if path != root && skipWatchDir(d.Name()) {
+				return filepath.SkipDir
 			}
 			return w.watcher.Add(path)
 		}); err != nil {
@@ -196,51 +212,111 @@ func (w *Watcher) initialSync() error {
 		}
 	}
 
+	// Non-C# files (Zig/Python) do not belong to a .sln solution, so enqueue
+	// them directly to trigger their own analyser pipelines. Zig files are
+	// coalesced per project into a single serialized project refresh.
+	for _, filePath := range changedFiles {
+		ext := strings.ToLower(filepath.Ext(filePath))
+		if ext == ".cs" {
+			continue
+		}
+		if ext == ".zig" {
+			w.scheduleZigProjectRefresh(findZigProjectRootForFile(filePath))
+			continue
+		}
+		w.workQueue <- Event{
+			Path:       filePath,
+			ChangeType: "modified",
+		}
+	}
+
 	log.Printf("Initial sync: enqueued %d changed file(s) for processing", len(changedFiles))
 	return nil
 }
 
-func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
-	cmd := exec.Command("git", "rev-parse", "HEAD")
+// gitOutput runs a git subcommand in dir and returns its stdout.
+func gitOutput(dir string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", args...)
 	proc.HideWindow(cmd)
-	cmd.Dir = w.config.InputDir
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("no git history")
-	}
+	cmd.Dir = dir
+	return cmd.Output()
+}
 
-	cmd = exec.Command("git", "diff", "--name-only", "HEAD")
-	proc.HideWindow(cmd)
-	cmd.Dir = w.config.InputDir
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("git diff: %w", err)
-	}
-
-	diffSet := make(map[string]bool)
-	rawLines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	for _, line := range rawLines {
+// addGitPaths adds the newline-separated relative paths from git output to set,
+// resolved against dir.
+func addGitPaths(set map[string]bool, dir string, output []byte) {
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		fullPath := filepath.Join(w.config.InputDir, line)
-		diffSet[filepath.Clean(fullPath)] = true
+		fullPath := filepath.Join(dir, line)
+		set[filepath.Clean(fullPath)] = true
+	}
+}
+
+// collectSubmoduleDirs finds nested git repositories (submodules) under root.
+// The parent repo's git diff reports a submodule only as a directory entry, so
+// changes inside it must be queried per submodule.
+func collectSubmoduleDirs(root string) []string {
+	var subs []string
+	cleanRoot := filepath.Clean(root)
+	_ = filepath.WalkDir(cleanRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != cleanRoot && skipWatchDir(d.Name()) {
+			return filepath.SkipDir
+		}
+		if path == cleanRoot {
+			return nil
+		}
+		// A submodule has a ".git" entry (directory for standalone clones,
+		// file pointing at the superproject for real submodules).
+		if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+			subs = append(subs, path)
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return subs
+}
+
+func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
+	if _, err := gitOutput(w.config.InputDir, "rev-parse", "HEAD"); err != nil {
+		return nil, fmt.Errorf("no git history")
 	}
 
+	diffSet := make(map[string]bool)
+	output, err := gitOutput(w.config.InputDir, "diff", "--name-only", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("git diff: %w", err)
+	}
+	addGitPaths(diffSet, w.config.InputDir, output)
+
 	// Also check staged changes
-	cmd = exec.Command("git", "diff", "--cached", "--name-only")
-	proc.HideWindow(cmd)
-	cmd.Dir = w.config.InputDir
-	output, err = cmd.Output()
-	if err == nil {
-		stagedLines := strings.Split(strings.TrimSpace(string(output)), "\n")
-		for _, line := range stagedLines {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			fullPath := filepath.Join(w.config.InputDir, line)
-			diffSet[filepath.Clean(fullPath)] = true
+	if out, err := gitOutput(w.config.InputDir, "diff", "--cached", "--name-only"); err == nil {
+		addGitPaths(diffSet, w.config.InputDir, out)
+	}
+
+	// Untracked files (e.g. newly added Zig sources) are not in git diff
+	if out, err := gitOutput(w.config.InputDir, "ls-files", "--others", "--exclude-standard"); err == nil {
+		addGitPaths(diffSet, w.config.InputDir, out)
+	}
+
+	// Submodules: query each nested repo with the same checks
+	for _, sub := range collectSubmoduleDirs(w.config.InputDir) {
+		if out, err := gitOutput(sub, "diff", "--name-only", "HEAD"); err == nil {
+			addGitPaths(diffSet, sub, out)
+		}
+		if out, err := gitOutput(sub, "diff", "--cached", "--name-only"); err == nil {
+			addGitPaths(diffSet, sub, out)
+		}
+		if out, err := gitOutput(sub, "ls-files", "--others", "--exclude-standard"); err == nil {
+			addGitPaths(diffSet, sub, out)
 		}
 	}
 
@@ -255,34 +331,37 @@ func (w *Watcher) getGitChangedFiles(files []string) ([]string, error) {
 }
 
 func (w *Watcher) getGitDeletedFiles() []string {
-	cmd := exec.Command("git", "rev-parse", "HEAD")
-	proc.HideWindow(cmd)
-	cmd.Dir = w.config.InputDir
-	if err := cmd.Run(); err != nil {
+	if _, err := gitOutput(w.config.InputDir, "rev-parse", "HEAD"); err != nil {
 		return nil
 	}
 
-	cmd = exec.Command("git", "diff", "--name-only", "HEAD")
-	proc.HideWindow(cmd)
-	cmd.Dir = w.config.InputDir
-	output, err := cmd.Output()
+	output, err := gitOutput(w.config.InputDir, "diff", "--name-only", "HEAD")
 	if err != nil {
 		return nil
 	}
 
 	var deleted []string
-	rawLines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	for _, line := range rawLines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fullPath := filepath.Join(w.config.InputDir, line)
-		cleanPath := filepath.Clean(fullPath)
-		if _, statErr := os.Stat(cleanPath); os.IsNotExist(statErr) {
-			if router.IsSupported(cleanPath) {
-				deleted = append(deleted, cleanPath)
+	collectDeleted := func(dir string, out []byte) {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
 			}
+			fullPath := filepath.Join(dir, line)
+			cleanPath := filepath.Clean(fullPath)
+			if _, statErr := os.Stat(cleanPath); os.IsNotExist(statErr) {
+				if router.IsSupported(cleanPath) {
+					deleted = append(deleted, cleanPath)
+				}
+			}
+		}
+	}
+	collectDeleted(w.config.InputDir, output)
+
+	// Deleted files inside submodules are not listed in the parent diff
+	for _, sub := range collectSubmoduleDirs(w.config.InputDir) {
+		if out, err := gitOutput(sub, "diff", "--name-only", "HEAD"); err == nil {
+			collectDeleted(sub, out)
 		}
 	}
 	return deleted
@@ -292,6 +371,13 @@ func (w *Watcher) queueDeletionWithCascade(delPath string) {
 	w.hashLock.Lock()
 	delete(w.fileHashes, delPath)
 	w.hashLock.Unlock()
+
+	// A deleted .zig file can leave dangling references or stale entities in
+	// sibling files; schedule a project refresh so the scoped diff re-syncs
+	// the whole project (the deleted file's entities are removed by the diff).
+	if strings.ToLower(filepath.Ext(delPath)) == ".zig" {
+		w.scheduleZigProjectRefresh(findZigProjectRootForFile(delPath))
+	}
 
 	// Find entities that belonged to the deleted file
 	names, err := w.config.LightRAGConfig.GetEntitiesByFilePath(delPath)
@@ -435,13 +521,31 @@ func (w *Watcher) analyseSolution(sln string) ([]pipeline.AnalyserResult, error)
 	return results, nil
 }
 
+// skipWatchDir reports directories that never contain source the graph should
+// index (VCS metadata, Zig caches/installed packages, JS deps, tool scratch).
+func skipWatchDir(name string) bool {
+	switch name {
+	case ".git", ".zig-cache", "zig-pkg", "zig-out", "node_modules", ".coderag":
+		return true
+	}
+	return false
+}
+
 func (w *Watcher) collectSupportedFiles() ([]string, error) {
 	var files []string
-	err := filepath.Walk(w.config.InputDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
+	root := filepath.Clean(w.config.InputDir)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return nil
 		}
-		if info.IsDir() {
+		if d.IsDir() {
+			// Never prune the root itself, even if it happens to have a skipped name.
+			if path != root && skipWatchDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if router.IsSupported(path) {
@@ -587,8 +691,61 @@ func (w *Watcher) readEvents() {
 	}
 }
 
+// findZigProjectRootForFile walks up from a .zig file to the nearest dir
+// containing build.zig (falls back to the file's dir).
+func findZigProjectRootForFile(filePath string) string {
+	dir := filepath.Dir(filePath)
+	for i := 0; i < 10; i++ {
+		if _, err := os.Stat(filepath.Join(dir, "build.zig")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return filepath.Dir(filePath)
+}
+
+// scheduleZigProjectRefresh debounces Zig file events per project directory
+// and enqueues a single zig-refresh event that re-analyses the whole project.
+func (w *Watcher) scheduleZigProjectRefresh(projectDir string) {
+	w.zigMu.Lock()
+	if t, ok := w.zigTimers[projectDir]; ok {
+		t.Stop()
+	}
+	w.zigTimers[projectDir] = time.AfterFunc(800*time.Millisecond, func() {
+		w.zigMu.Lock()
+		delete(w.zigTimers, projectDir)
+		w.zigMu.Unlock()
+		select {
+		case w.workQueue <- Event{Path: projectDir, ChangeType: "zig-refresh"}:
+		case <-w.stopEvent:
+		}
+	})
+	w.zigMu.Unlock()
+}
+
 func (w *Watcher) handleEvent(event fsnotify.Event) {
 	path := filepath.Clean(event.Name)
+
+	// Directory events: watch newly created directories so files inside them are
+	// observed, and never queue directory paths as files.
+	info, statErr := os.Stat(path)
+	if statErr == nil && info.IsDir() {
+		if event.Has(fsnotify.Create) && w.watcher != nil && !skipWatchDir(filepath.Base(path)) {
+			if err := w.watcher.Add(path); err != nil {
+				log.Printf("Watcher: failed to add directory %s: %v", path, err)
+			}
+		}
+		return
+	}
+
+	if !router.IsSupported(path) {
+		return
+	}
+
 	if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
 		w.queueDeletionWithCascade(path)
 		return
@@ -612,6 +769,10 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			if prevHash != "" {
 				changeType = "modified"
 			}
+			if strings.ToLower(filepath.Ext(path)) == ".zig" {
+				w.scheduleZigProjectRefresh(findZigProjectRootForFile(path))
+				return
+			}
 			w.workQueue <- Event{Path: path, ChangeType: changeType}
 		})
 	}
@@ -633,19 +794,39 @@ func (w *Watcher) worker() {
 }
 
 func (w *Watcher) processEvent(ev Event) {
+	if w.config.IsPaused != nil && w.config.IsPaused() {
+		log.Printf("Watcher: paused; skipping event %s (%s)", ev.Path, ev.ChangeType)
+		return
+	}
 	if ev.ChangeType == "initial" {
 		log.Printf("Initial sync processing: %s", ev.Path)
 	} else {
 		log.Printf("Processing %s: %s", ev.ChangeType, ev.Path)
 	}
 	status.Default.Detail("debounce", ev.Path, "processing %s change", ev.ChangeType)
+	if ev.ChangeType == "zig-refresh" {
+		if err := pipeline.RefreshZigProject(ev.Path, w.config.LightRAGConfig); err != nil {
+			log.Printf("Pipeline failed for %s: %v", ev.Path, err)
+			status.Default.Error("scan", "pipeline failed for %s: %v", ev.Path, err)
+			return
+		}
+		if w.config.OnSynced != nil {
+			w.config.OnSynced()
+		}
+		return
+	}
 	if ev.ChangeType == "deleted" {
 		status.Default.Stage("crud", "removing entities of deleted file")
-		if err := w.config.LightRAGConfig.DeleteDocument(ev.Path); err != nil {
-			log.Printf("Delete document failed: %v", err)
-		}
+		// Do NOT call DeleteDocument here: its DELETE /documents {"file_source": ...}
+		// payload makes LightRAG drop every document and the whole graph in the
+		// workspace. Code graphs have no prose documents anyway, so deletion is
+		// handled by the cascaded zig-refresh (see scheduleZigProjectRefresh) and
+		// by removing the deleted file's entities below.
 		if err := w.config.LightRAGConfig.DeleteEntitiesByFilePath(ev.Path); err != nil {
 			log.Printf("Delete entities by filepath failed: %v", err)
+		}
+		if w.config.OnSynced != nil {
+			w.config.OnSynced()
 		}
 		return
 	}
@@ -653,12 +834,20 @@ func (w *Watcher) processEvent(ev Event) {
 		if err := pipeline.RunEventWithChangeType(ev.Path, w.config.LightRAGConfig, ev.Results, ev.ChangeType); err != nil {
 			log.Printf("Pipeline failed for %s: %v", ev.Path, err)
 			status.Default.Error("scan", "pipeline failed for %s: %v", ev.Path, err)
+			return
+		}
+		if w.config.OnSynced != nil {
+			w.config.OnSynced()
 		}
 		return
 	}
 	if err := pipeline.RunEvent(ev.Path, w.config.LightRAGConfig, ev.Results); err != nil {
 		log.Printf("Pipeline failed for %s: %v", ev.Path, err)
 		status.Default.Error("scan", "pipeline failed for %s: %v", ev.Path, err)
+		return
+	}
+	if w.config.OnSynced != nil {
+		w.config.OnSynced()
 	}
 }
 

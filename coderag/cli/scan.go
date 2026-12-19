@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/coderag/crud"
@@ -139,22 +142,21 @@ func scanCmd(c *cli.Context) error {
 	// through the `coderag` CLI binary — no separate executables need
 	// to be invoked by the user.
 	sln := findSolutionFile(inputDir)
+	var scanErr error
 	if sln != "" {
-		return scanCSharpProject(inputDir, ws, sln, analyserOut, clean, client, rep)
+		scanErr = scanCSharpProject(inputDir, ws, sln, analyserOut, clean, client, rep)
+	} else if zigRoots := findZigProjectDirs(inputDir); len(zigRoots) > 0 {
+		scanErr = scanZigProjects(inputDir, ws, zigRoots, analyserOut, clean, client, rep)
+	} else if pyProject := findPyProjectToml(inputDir); pyProject != "" {
+		scanErr = scanPythonProject(inputDir, ws, pyProject, analyserOut, clean, client, rep)
+	} else {
+		rep.Error("scan", "no .sln, build.zig, or pyproject.toml found in %s", inputDir)
+		return fmt.Errorf("no .sln, build.zig, or pyproject.toml found in %s - codeRAG supports C# solutions, Zig projects (build.zig), and Python projects (pyproject.toml)", inputDir)
 	}
-
-	zigRoot := findZigBuildFile(inputDir)
-	if zigRoot != "" {
-		return scanZigProject(inputDir, ws, zigRoot, analyserOut, clean, client, rep)
+	if scanErr == nil {
+		syncGraphSnapshot(inputDir, ws)
 	}
-
-	pyProject := findPyProjectToml(inputDir)
-	if pyProject != "" {
-		return scanPythonProject(inputDir, ws, pyProject, analyserOut, clean, client, rep)
-	}
-
-	rep.Error("scan", "no .sln, build.zig, or pyproject.toml found in %s", inputDir)
-	return fmt.Errorf("no .sln, build.zig, or pyproject.toml found in %s — codeRAG supports C# solutions, Zig projects (build.zig), and Python projects (pyproject.toml)", inputDir)
+	return scanErr
 }
 
 // scanCSharpProject is the original C# scan path: one .sln → one
@@ -259,6 +261,131 @@ func scanZigProject(inputDir, ws, projectDir, analyserOut string, clean bool, cl
 	return nil
 }
 
+// scanZigProjects scans one or more Zig project roots into the same
+// workspace. A monorepo root can contain several independent build.zig
+// projects (e.g. core/zig + engine/IsoEngine); each one is analysed
+// separately but all results land in the root's single knowledge graph.
+func scanZigProjects(inputDir, ws string, roots []string, analyserOut string, clean bool, client *crud.Config, rep *status.Reporter) error {
+	if len(roots) == 1 {
+		return scanZigProject(inputDir, ws, roots[0], analyserOut, clean, client, rep)
+	}
+
+	rep.Stage("scan", "scan started (zig): %s%s", inputDir, map[bool]string{true: " (--clean)", false: ""}[clean])
+	pushProjectStart(inputDir, ws, "zig", client.BaseURL)
+
+	log.Printf("Using workspace '%s' for project %s", ws, inputDir)
+	client.Workspace = ws
+
+	var combined []pipeline.AnalyserResult
+	for _, root := range roots {
+		log.Printf("Found Zig project root: %s", root)
+		rep.Detail("analyse", root, "Zig project root")
+
+		// Each root gets its own output dir so sidecar files from
+		// different projects never overwrite one another.
+		subOut := filepath.Join(analyserOut, zigProjectSlug(inputDir, root))
+		log.Printf("Running Zig analyser on %s...", root)
+		results, err := pipeline.RunZigAnalyser(root, subOut)
+		if err != nil {
+			rep.Error("analyse", "Zig analyser failed for %s: %v", root, err)
+			return fmt.Errorf("Zig analyser failed for %s: %w", root, err)
+		}
+		// The analyser always emits COVERAGE|.|{...}; retag each root's rows
+		// with its project label so all roots keep distinct coverage entities.
+		results = retagZigCoverage(results, zigProjectLabel(inputDir, root))
+		log.Printf("Zig analyser produced %d output files for %s", len(results), root)
+		combined = append(combined, results...)
+	}
+
+	if len(combined) == 0 {
+		rep.Error("analyse", "Zig analyser produced no output for %s", inputDir)
+		return fmt.Errorf("Zig analyser produced no output for %s", inputDir)
+	}
+	log.Printf("Zig analyser produced %d output files total", len(combined))
+	rep.Counts("analyse", map[string]int{"files": len(combined)})
+
+	log.Printf("Applying results to knowledge graph...")
+	if err := pipeline.ApplyZigScanResults(client, inputDir, combined); err != nil {
+		rep.Error("crud", "failed to apply Zig scan results: %v", err)
+		return fmt.Errorf("failed to apply Zig scan results: %w", err)
+	}
+
+	stats, err := client.GetAllEntities()
+	if err != nil {
+		log.Printf("Scan complete (could not get entity count: %v)", err)
+		rep.Done("scan complete")
+	} else {
+		log.Printf("Scan complete. Knowledge graph now contains %d entities", len(stats))
+		rep.Done("scan complete: knowledge graph now contains %d entities", len(stats))
+	}
+
+	// Build a minimal scanStats for the project registry (counts come
+	// from the analyse/apply logs above).
+	scan := scanStats{
+		Files:           len(combined),
+		EntitiesCreated: len(stats),
+	}
+	if err := pushProjectDone(ws, inputDir, "zig", client.BaseURL, scan, "idle", fmt.Sprintf("scan complete: %d entities", len(stats))); err != nil {
+		log.Printf("Warning: failed to publish project state: %v", err)
+	}
+
+	return nil
+}
+
+// zigProjectSlug turns a project root into a filesystem-safe subdir
+// name relative to the scanned inputDir, e.g. "core/zig" -> "core__zig".
+// Falls back to the root's base name when the paths cannot be related.
+func zigProjectSlug(inputDir, root string) string {
+	rel, err := filepath.Rel(inputDir, root)
+	if err != nil || rel == "" || rel == "." {
+		rel = filepath.Base(root)
+	}
+	rel = strings.ReplaceAll(rel, string(filepath.Separator), "__")
+	rel = strings.NewReplacer("/", "__", "\\", "_", " ", "_").Replace(rel)
+	return rel
+}
+
+// zigProjectLabel returns a readable, slash-separated label for a Zig
+// project root relative to the scanned inputDir (e.g. "core/zig").
+// Falls back to the raw root path when the paths cannot be related.
+func zigProjectLabel(inputDir, root string) string {
+	rel, err := filepath.Rel(inputDir, root)
+	if err != nil || rel == "" {
+		rel = root
+	}
+	return strings.ReplaceAll(rel, "\\", "/")
+}
+
+// retagZigCoverage rewrites COVERAGE|<key>|<json> rows so each scanned Zig
+// project keeps a distinct entity name and a readable project label in the
+// JSON payload (the analyser always emits the key ".").
+func retagZigCoverage(results []pipeline.AnalyserResult, project string) []pipeline.AnalyserResult {
+	out := make([]pipeline.AnalyserResult, 0, len(results))
+	for _, r := range results {
+		lines := strings.Split(r.Content, "\n")
+		for i, line := range lines {
+			if !strings.HasPrefix(line, "COVERAGE|") {
+				continue
+			}
+			parts := strings.SplitN(line, "|", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(parts[2]), &payload); err == nil && payload != nil {
+				payload["project"] = project
+				if b, err := json.Marshal(payload); err == nil {
+					parts[2] = string(b)
+				}
+			}
+			parts[1] = project
+			lines[i] = strings.Join(parts, "|")
+		}
+		out = append(out, pipeline.AnalyserResult{Filename: r.Filename, Content: strings.Join(lines, "\n")})
+	}
+	return out
+}
+
 // scanPythonProject is the Python scan path: pyproject.toml marks the project root
 // → one RunPythonAnalyser call walks the whole project → one
 // ApplyPythonScanResults call ingests all .txt sidecars into LightRAG.
@@ -346,6 +473,43 @@ func findZigBuildFile(inputDir string) string {
 		dir = parent
 	}
 	return ""
+}
+
+// findZigProjectDirs returns every Zig project root reachable from
+// inputDir. If inputDir sits inside an existing project, the walk-up
+// in findZigBuildFile wins so scanning a subdirectory keeps targeting
+// its parent project. Otherwise inputDir is walked recursively to find
+// a monorepo layout with several independent build.zig projects.
+func findZigProjectDirs(inputDir string) []string {
+	if root := findZigBuildFile(inputDir); root != "" {
+		return []string{root}
+	}
+
+	var roots []string
+	_ = filepath.WalkDir(inputDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		// Skip VCS metadata, build caches, and dependency stores.
+		switch d.Name() {
+		case ".git", ".zig-cache", "zig-pkg", "zig-out", "node_modules", ".coderag":
+			if path != inputDir {
+				return fs.SkipDir
+			}
+		}
+		if info, statErr := os.Stat(filepath.Join(path, "build.zig")); statErr == nil && !info.IsDir() {
+			roots = append(roots, path)
+			// Nested cache/pkg dirs below a project root are not separate
+			// projects, so stop descending once a root is found.
+			return fs.SkipDir
+		}
+		return nil
+	})
+	sort.Strings(roots)
+	return roots
 }
 
 // findPyProjectToml walks up from inputDir looking for a pyproject.toml
