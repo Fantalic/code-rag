@@ -351,7 +351,9 @@ about a second.
 ### Docker services won't start
 
 - **Docker Desktop not running** → start it, wait for the whale icon, retry.
-- **Podman machine not running (Windows/macOS)** → `podman machine start`, retry.
+- **Podman machine not running (Windows/macOS)** → `coderag start` / `coderag mcp`
+  auto-start the Podman machine; you can also run `podman machine start` manually.
+  If auto-start fails, the error includes the `podman machine start` output.
 - **`podman compose` not available** → install Podman Desktop (ships a compose
   provider) or `pip install podman-compose`, then re-run.
 - **Ports 9621/9622 in use** → `netstat -ano | findstr 9621`; stop whatever owns them,

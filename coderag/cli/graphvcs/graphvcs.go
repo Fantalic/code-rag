@@ -577,6 +577,17 @@ func readManifest(repoDir string) (manifest, bool) {
 	return m, true
 }
 
+// LastSourceMeta returns the source branch/commit/dirty state recorded in the
+// graph snapshot manifest for projectID. ok is false when no snapshot manifest
+// exists yet.
+func LastSourceMeta(projectID string) (SourceMeta, bool) {
+	m, ok := readManifest(RepoDir(projectID))
+	if !ok {
+		return SourceMeta{}, false
+	}
+	return SourceMeta{Branch: m.SourceBranch, Commit: m.SourceCommit, Dirty: m.Dirty}, true
+}
+
 // sameManifestMeta reports whether two manifests describe the same snapshot,
 // ignoring the export timestamp.
 func sameManifestMeta(a, b manifest) bool {

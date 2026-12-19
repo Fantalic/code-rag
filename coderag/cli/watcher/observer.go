@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/coderag/crud"
+	"github.com/coderag/graphvcs"
 	"github.com/coderag/pipeline"
 	"github.com/coderag/proc"
+	"github.com/coderag/registry"
 	"github.com/coderag/router"
 	"github.com/coderag/status"
 	"github.com/fsnotify/fsnotify"
@@ -170,13 +172,41 @@ func (w *Watcher) initialSync() error {
 		w.hashLock.Unlock()
 	}
 
-	changedFiles, err := w.getGitChangedFiles(files)
-	if err != nil {
-		log.Printf("Initial sync: git diff unavailable, processing all files: %v", err)
+	// Working-tree changes (uncommitted edits, staged changes, untracked files).
+	changedFiles, gitErr := w.getGitChangedFiles(files)
+	if gitErr != nil {
+		log.Printf("Initial sync: git diff unavailable, processing all files: %v", gitErr)
 		changedFiles = files
 	}
-
 	deletedFiles := w.getGitDeletedFiles()
+
+	// Working-tree git diff is blind to commits made while the watcher was
+	// off: a clean checkout whose HEAD moved still has a stale graph. Compare
+	// HEAD with the commit recorded in the graph snapshot manifest, and fall
+	// back to processing every supported file if no snapshot manifest exists.
+	lastCommit, lastDirty, hasSnapshot := w.lastSnapshotMeta()
+	headCommit := currentGitCommit(w.config.InputDir)
+	if headCommit != "" {
+		currentDirty := gitWorkingTreeDirty(w.config.InputDir)
+		headMoved := hasSnapshot && lastCommit != "" && !strings.EqualFold(lastCommit, headCommit)
+		revertedClean := hasSnapshot && lastCommit != "" && strings.EqualFold(lastCommit, headCommit) && lastDirty && !currentDirty
+		switch {
+		case headMoved:
+			log.Printf("Initial sync: graph snapshot is at %s but HEAD is %s; processing all supported files",
+				shortHash(lastCommit), shortHash(headCommit))
+			changedFiles = files
+			deletedFiles = append(deletedFiles, w.getGitCommittedDeletedFiles(lastCommit, headCommit)...)
+		case revertedClean:
+			log.Printf("Initial sync: graph snapshot was built from dirty files but the tree is now clean; processing all supported files")
+			changedFiles = files
+		case !hasSnapshot && gitErr == nil && len(changedFiles) == 0 && len(deletedFiles) == 0:
+			log.Printf("Initial sync: no graph snapshot commit recorded; processing all supported files to verify the index")
+			changedFiles = files
+		}
+	}
+
+	// Dedupe deleted paths (working-tree deletions and committed deletions can overlap).
+	deletedFiles = dedupePaths(deletedFiles)
 
 	// Handle deleted files: clean up + cascade to affected files
 	if len(deletedFiles) > 0 {
@@ -191,7 +221,7 @@ func (w *Watcher) initialSync() error {
 		return nil
 	}
 
-	log.Printf("Initial sync: %d file(s) changed since last commit", len(changedFiles))
+	log.Printf("Initial sync: %d file(s) to process", len(changedFiles))
 	status.Default.Stage("watch", "initial sync: %d changed file(s)", len(changedFiles))
 
 	solutions := w.groupFilesBySolution(changedFiles)
@@ -254,6 +284,99 @@ func addGitPaths(set map[string]bool, dir string, output []byte) {
 		fullPath := filepath.Join(dir, line)
 		set[filepath.Clean(fullPath)] = true
 	}
+}
+
+// lastSnapshotMeta reads the source commit/dirty state recorded in the graph
+// snapshot manifest for the watched project (graphvcs keyed by project path id).
+func (w *Watcher) lastSnapshotMeta() (commit string, dirty bool, ok bool) {
+	abs, err := filepath.Abs(w.config.InputDir)
+	if err != nil {
+		abs = w.config.InputDir
+	}
+	meta, ok := graphvcs.LastSourceMeta(registry.NewID(abs))
+	if !ok {
+		return "", false, false
+	}
+	return strings.TrimSpace(meta.Commit), meta.Dirty, true
+}
+
+// currentGitCommit returns HEAD for dir, or "" when dir is not a git repo.
+func currentGitCommit(dir string) string {
+	out, err := gitOutput(dir, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// gitWorkingTreeDirty reports whether git status has tracked or untracked
+// changes (matching how graph snapshots record SourceMeta.Dirty).
+func gitWorkingTreeDirty(dir string) bool {
+	out, err := gitOutput(dir, "status", "--porcelain")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
+func shortHash(h string) string {
+	if len(h) > 7 {
+		return h[:7]
+	}
+	return h
+}
+
+func dedupePaths(paths []string) []string {
+	seen := make(map[string]bool, len(paths))
+	var out []string
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+// getGitCommittedDeletedFiles lists supported files deleted in commits between
+// oldCommit and the current HEAD (parent repo and nested submodules).
+func (w *Watcher) getGitCommittedDeletedFiles(oldCommit, newCommit string) []string {
+	var deleted []string
+	collectRange := func(dir, oldRev, newRev string) {
+		out, err := gitOutput(dir, "diff", "--diff-filter=D", "--name-only", oldRev+".."+newRev)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			full := filepath.Clean(filepath.Join(dir, line))
+			if router.IsSupported(full) {
+				deleted = append(deleted, full)
+			}
+		}
+	}
+	collectRange(w.config.InputDir, oldCommit, newCommit)
+
+	for _, sub := range collectSubmoduleDirs(w.config.InputDir) {
+		rel, err := filepath.Rel(w.config.InputDir, sub)
+		if err != nil {
+			continue
+		}
+		// The old submodule commit is the gitlink stored in oldCommit.
+		out, err := gitOutput(w.config.InputDir, "rev-parse", oldCommit+":"+filepath.ToSlash(rel))
+		if err != nil {
+			continue
+		}
+		if oldSub := strings.TrimSpace(string(out)); oldSub != "" {
+			collectRange(sub, oldSub, "HEAD")
+		}
+	}
+	return deleted
 }
 
 // collectSubmoduleDirs finds nested git repositories (submodules) under root.

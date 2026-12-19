@@ -64,9 +64,15 @@ func proxyCmd(c *cli.Context) error {
 		const container = "lightrag-server"
 		opts.IdleTimeout = idleTimeout
 		opts.StopUpstream = func() error {
+			if err := ensureEngineRunning(context.Background()); err != nil {
+				return err
+			}
 			return runContainerCommand(engine, "stop", "-t", "5", container)
 		}
 		opts.StartUpstream = func() error {
+			if err := ensureEngineRunning(context.Background()); err != nil {
+				return err
+			}
 			return runContainerCommand(engine, "start", container)
 		}
 		idleLabel = idleTimeout.String()

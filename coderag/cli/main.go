@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -487,6 +488,9 @@ func ensureLightRAGMode(ctx context.Context, workspace string, wantWebUI, enforc
 	if composeFile == "" {
 		return fmt.Errorf("docker-compose.yml not found; run coderag from the codeRAG repo root or set CODERAG_COMPOSE=<path>")
 	}
+	if err := ensureEngineRunning(ctx); err != nil {
+		return fmt.Errorf("container engine not ready: %w", err)
+	}
 
 	if !quietMode {
 		log.Printf("Starting Docker services with workspace '%s'...", workspace)
@@ -498,7 +502,13 @@ func ensureLightRAGMode(ctx context.Context, workspace string, wantWebUI, enforc
 	}
 	upCmd := composeCmd(ctx, "-f", composeFile, "up", "-d")
 	upCmd.Env = append(os.Environ(), append([]string{"WORKSPACE=" + workspace, webuiEnv}, embeddingComposeEnv()...)...)
+	var composeOut bytes.Buffer
+	upCmd.Stdout = &composeOut
+	upCmd.Stderr = &composeOut
 	if err := upCmd.Run(); err != nil {
+		if msg := strings.TrimSpace(composeOut.String()); msg != "" {
+			return fmt.Errorf("docker compose failed: %w: %s", err, msg)
+		}
 		return fmt.Errorf("docker compose failed: %w", err)
 	}
 
