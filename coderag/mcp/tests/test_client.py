@@ -554,6 +554,80 @@ class TestFindDeadCode:
         resp = await client.find_dead_code()
         assert resp.total == 0
 
+    @pytest.mark.asyncio
+    async def test_zig_dead_code_only_functions_outside_tests(self):
+        client = LightRAGClient()
+        graph = self._make_graph(
+            nodes=[
+                {
+                    "id": "Widget",
+                    "properties": {
+                        "entity_type": "STRUCT",
+                        "entity_name": "Widget",
+                        "file_path": "src/widget.zig",
+                        "description": "struct Widget",
+                    },
+                },
+                {
+                    "id": "Widget.MAX",
+                    "properties": {
+                        "entity_type": "CONST",
+                        "entity_name": "Widget.MAX",
+                        "file_path": "src/widget.zig",
+                        "description": "const MAX",
+                    },
+                },
+                {
+                    "id": "harnessHelper",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "harnessHelper",
+                        "file_path": "tests/foo_test.zig",
+                        "description": "fn harnessHelper",
+                    },
+                },
+                {
+                    "id": "unitHelper",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "unitHelper",
+                        "file_path": "src/unit/tests/helpers.zig",
+                        "description": "fn unitHelper",
+                    },
+                },
+                {
+                    "id": "reallyUnused",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "reallyUnused",
+                        "file_path": "src/widget.zig",
+                        "description": "fn reallyUnused",
+                    },
+                },
+                {
+                    "id": "usedHelper",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "usedHelper",
+                        "file_path": "src/widget.zig",
+                        "description": "fn usedHelper",
+                    },
+                },
+            ],
+            edges=[
+                {
+                    "source": "Widget",
+                    "target": "usedHelper",
+                    "properties": {"keywords": "calls"},
+                },
+            ],
+        )
+        client.get_knowledge_graph = AsyncMock(return_value=graph)
+        resp = await client.find_dead_code()
+        names = {e.name for e in resp.entities}
+        assert names == {"reallyUnused"}
+        assert resp.total == 1
+
 
 class TestEntityResolution:
     """Shared resolver: exact match first, then unique qualified suffix."""

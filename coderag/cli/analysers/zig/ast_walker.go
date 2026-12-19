@@ -252,6 +252,15 @@ func (p *Parser) walkVariableRHS(n *sitter.Node) {
 	if n == nil {
 		return
 	}
+	if !isLocalVarDeclaration(n) {
+		// Plain assignments (`x = expr;`, `a.b = expr;`, `x += expr;`)
+		// are also parsed as variable_declaration, but their first named
+		// child is an lvalue expression rather than a declared name.
+		// Walking every named child catches the RHS regardless of the
+		// lvalue shape (e.g. `actor.current_job = selectJob(...)`).
+		p.walkNamedChildren(n)
+		return
+	}
 	sawIdent := false
 	for i := uint(0); i < n.NamedChildCount(); i++ {
 		c := n.NamedChild(i)
@@ -662,14 +671,12 @@ func (p *Parser) walkBlock(block *sitter.Node) {
 // for call-site detection.
 func (p *Parser) handleLocalVar(n *sitter.Node) {
 	name := p.firstIdentifierText(n)
-	if name == "" {
-		return
-	}
-	// Zig's grammar also parses plain assignments (`x = expr;`) as
-	// variable_declaration nodes. Only `const`/`var` introduce a
-	// binding; redeclaring on assignment would wipe an inferred type.
-	// Both forms still need their RHS walked for nested call sites.
-	if isLocalVarDeclaration(n) {
+	// Zig's grammar also parses plain assignments (`x = expr;`,
+	// `a.b = expr;`) as variable_declaration nodes. Only `const`/`var`
+	// introduce a binding; redeclaring on assignment would wipe an
+	// inferred type. Assignments like `a.b = ...` have no direct
+	// identifier child, so never bail out before walking the RHS.
+	if name != "" && isLocalVarDeclaration(n) {
 		// Infer before declaring so `var x = x` style self-references
 		// don't pick up the new binding's empty type.
 		typeName := p.inferLocalType(n)
@@ -701,6 +708,22 @@ func (p *Parser) walkNestedStatement(n *sitter.Node) {
 		}
 	default:
 		p.walkExpression(n)
+	}
+}
+
+// walkNamedChildren walks every named child of n through
+// walkExpression. Used where the grammar's field names are not
+// guaranteed to exist: walking all named children never drops a
+// nested call site.
+func (p *Parser) walkNamedChildren(n *sitter.Node) {
+	if n == nil {
+		return
+	}
+	for i := uint(0); i < n.NamedChildCount(); i++ {
+		c := n.NamedChild(i)
+		if c != nil {
+			p.walkExpression(c)
+		}
 	}
 }
 
@@ -742,16 +765,12 @@ func (p *Parser) walkExpression(n *sitter.Node) {
 				p.walkExpression(c)
 			}
 		}
-	case "field_expression":
-		p.walkExpression(p.field(n, "object"))
-	case "assignment_expression":
-		p.walkExpression(p.field(n, "left"))
-		p.walkExpression(p.field(n, "right"))
-	case "binary_expression":
-		p.walkExpression(p.field(n, "left"))
-		p.walkExpression(p.field(n, "right"))
-	case "unary_expression":
-		p.walkExpression(p.field(n, "argument"))
+	case "field_expression", "assignment_expression",
+		"binary_expression", "unary_expression":
+		// Walk all named children instead of looking up grammar field
+		// names: the grammar's field set varies across revisions, and a
+		// missed field silently drops the RHS call (e.g. `a + foo()`).
+		p.walkNamedChildren(n)
 	case "expression_statement", "return_expression", "defer_statement",
 		"errdefer_statement", "labeled_statement":
 		for i := uint(0); i < n.NamedChildCount(); i++ {
@@ -853,9 +872,21 @@ func (p *Parser) handleCallExpression(n *sitter.Node) {
 	case "identifier":
 		callee := p.text(fnNode)
 		if callee != "" && !p.isLocalName(callee) && p.index != nil {
-			if cands, ok := p.index.Functions[callee]; ok && len(cands) == 1 && cands[0].Owner == "" {
-				resolvedName = callee
-				resolvedFile = cands[0].FilePath
+			// A bare call inside a struct/union method resolves to a
+			// sibling method of the enclosing type first, e.g.
+			// `clamp(...)` inside `Actor.decayNeeds` -> `Actor.clamp`.
+			if p.currentType != "" {
+				if cands, ok := p.index.Functions[p.currentType+"."+callee]; ok && len(cands) > 0 {
+					resolvedName = p.currentType + "." + callee
+					resolvedFile = cands[0].FilePath
+					owner = p.currentType
+				}
+			}
+			if resolvedName == "" {
+				if cands, ok := p.index.Functions[callee]; ok && len(cands) == 1 && cands[0].Owner == "" {
+					resolvedName = callee
+					resolvedFile = cands[0].FilePath
+				}
 			}
 		}
 	case "field_expression":

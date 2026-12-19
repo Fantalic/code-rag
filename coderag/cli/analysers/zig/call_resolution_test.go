@@ -323,3 +323,139 @@ pub fn choose(x: u32) void {
 		}
 	}
 }
+
+// TestCallResolutionAssignmentAndBinaryExpressions locks in call
+// extraction when the call sits on the RHS of an assignment (parsed as
+// a variable_declaration in tree-sitter-zig, including field lvalues
+// like `actor.current_job = selectJob(...)`) and inside binary
+// expressions / conditions.
+func TestCallResolutionAssignmentAndBinaryExpressions(t *testing.T) {
+	dir := t.TempDir()
+	src := `fn target(it: u32) void {
+    _ = it;
+}
+
+fn helper() u32 {
+    return 0;
+}
+
+fn check(x: u32) bool {
+    return x > 0;
+}
+
+const Holder = struct {
+    current: u32,
+};
+
+pub fn loopAssign(items: []u32) void {
+    var x: u32 = 0;
+    for (items) |*it| {
+        x = target(it.*);
+    }
+}
+
+pub fn loopFieldAssign(items: []u32, h: *Holder) void {
+    for (items) |*it| {
+        h.current = target(it.*);
+    }
+}
+
+pub fn binaryRHS(a: u32) void {
+    const y = a + helper();
+    _ = y;
+}
+
+pub fn condition(x: u32) void {
+    if (check(x) > 0) {
+        _ = x;
+    }
+}
+`
+	path := filepath.Join(dir, "expr_calls.zig")
+	if err := writeFile(path, src); err != nil {
+		t.Fatalf("write expr_calls.zig: %v", err)
+	}
+
+	index, err := NewIndexBuilder().BuildIndex([]string{path})
+	if err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	fr, err := ParseFile(path, index)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+
+	checks := []struct {
+		caller string
+		callee string
+	}{
+		{"loopAssign", "target"},
+		{"loopFieldAssign", "target"},
+		{"binaryRHS", "helper"},
+		{"condition", "check"},
+	}
+	for _, want := range checks {
+		found := false
+		for _, c := range fr.Calls {
+			if c.CallerMethod == want.caller && c.CalleeName == want.callee {
+				found = true
+				if c.ResolvedFile == "" {
+					t.Errorf("CALL %s -> %s has empty ResolvedFile", want.caller, want.callee)
+				}
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing CALL %s -> %s; got %+v", want.caller, want.callee, fr.Calls)
+		}
+	}
+}
+
+// TestCallResolutionBareSiblingMethod locks in a bare call inside a
+// struct method resolving to a sibling method of the enclosing type
+// (e.g. `clamp(...)` inside `Actor.decayNeeds` -> `Actor.clamp`) when
+// no free function with that name exists.
+func TestCallResolutionBareSiblingMethod(t *testing.T) {
+	dir := t.TempDir()
+	src := `const A = struct {
+    pub fn m(self: *A) void {
+        _ = self;
+        m2();
+    }
+
+    fn m2() void {}
+};
+`
+	path := filepath.Join(dir, "sibling.zig")
+	if err := writeFile(path, src); err != nil {
+		t.Fatalf("write sibling.zig: %v", err)
+	}
+
+	index, err := NewIndexBuilder().BuildIndex([]string{path})
+	if err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	fr, err := ParseFile(path, index)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+
+	found := false
+	for _, c := range fr.Calls {
+		if c.CalleeName == "m2" {
+			t.Errorf("bare call resolved to free m2, got %+v", c)
+		}
+		if c.CallerMethod == "A.m" && c.CalleeName == "A.m2" {
+			found = true
+			if c.CalleeOwner != "A" {
+				t.Errorf("CALL A.m -> A.m2 owner = %q, want %q", c.CalleeOwner, "A")
+			}
+			if c.ResolvedFile == "" {
+				t.Error("CALL A.m -> A.m2 has empty ResolvedFile")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("missing CALL A.m -> A.m2; got %+v", fr.Calls)
+	}
+}

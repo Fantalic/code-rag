@@ -1671,6 +1671,11 @@ class LightRAGClient:
         ``... -> RETURNS -> int [public]`` for a regular method vs.
         ``this string s, int times`` for an extension method).
 
+        For Zig graphs only functions are checked (structs, fields and
+        constants are referenced in type positions that are not tracked
+        as call edges) and test files (`*_test.zig`, `/tests/` paths)
+        are skipped because calls inside test blocks are not emitted.
+
         Args:
             min_age_days: 0 = include all files; >0 = require file mtime
                 older than `now - min_age_days*86400`. Files without a
@@ -1793,6 +1798,18 @@ class LightRAGClient:
             fp = fp_raw.lower().replace("\\", "/") if fp_raw else ""
             if not fp:
                 continue
+
+            if lang == "zig":
+                # Only callable symbols are candidates: struct fields,
+                # types and constants are used in type/ownership
+                # positions that are not recorded as `calls` edges, so
+                # flagging them is pure noise.
+                if node_type.upper() != "FUNCTION":
+                    continue
+                # Calls inside `test "..."` blocks are intentionally not
+                # emitted, so test-only helpers would always look dead.
+                if fp.endswith("_test.zig") or "/tests/" in fp:
+                    continue
 
             description = props.get("description") or ""
 
