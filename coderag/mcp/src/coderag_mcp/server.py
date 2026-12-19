@@ -1309,17 +1309,28 @@ async def get_source(
         )
     client = _client_for(ctx)
     try:
-        if entity_name and not (start_line and end_line):
+        # Resolve the entity's file (and any missing span) whenever the caller
+        # didn't supply a complete file_path + line range. Passing entity_name
+        # together with start_line/end_line used to skip the lookup and fail
+        # with "No file_path available".
+        if entity_name and (not file_path or not (start_line and end_line)):
             graph = await client.get_knowledge_graph(label="*")
             node = client.find_entity(graph, entity_name)
             if node is None:
-                return _error(
-                    "get_source", LookupError(f"Entity '{entity_name}' not found")
-                )
-            props = node.get("properties") or {}
-            file_path = node.get("file_path") or props.get("file_path") or file_path
-            start_line = int(props.get("start_line") or 0)
-            end_line = int(props.get("end_line") or 0)
+                if not file_path:
+                    return _error(
+                        "get_source", LookupError(f"Entity '{entity_name}' not found")
+                    )
+            else:
+                props = node.get("properties") or {}
+                if not file_path:
+                    file_path = (
+                        node.get("file_path") or props.get("file_path") or file_path
+                    )
+                if not start_line:
+                    start_line = int(props.get("start_line") or 0)
+                if not end_line:
+                    end_line = int(props.get("end_line") or 0)
     except LightRAGError as e:
         return _error("get_source", e)
     except Exception as e:

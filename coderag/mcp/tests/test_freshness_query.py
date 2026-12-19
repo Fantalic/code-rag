@@ -768,3 +768,66 @@ async def test_query_codebase_caller_intent_zero_edges_note(tmp_path, monkeypatc
     )
     assert result["data"]["entities"] == []
     assert result["data"]["relationships"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_source_resolves_file_when_lines_supplied(tmp_path, monkeypatch):
+    """Regression: start_line/end_line supplied without file_path used to skip
+    the graph lookup and fail with 'No file_path available'."""
+    root = tmp_path / "ws-source"
+    src = root / "src"
+    src.mkdir(parents=True)
+    puppet = src / "puppet.zig"
+    puppet.write_text(
+        "\n".join(f"// line {i}" for i in range(1, 261)) + "\n", encoding="utf-8"
+    )
+    registry = tmp_path / "projects.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "projects": [
+                    {
+                        "id": "h",
+                        "name": "GAME_never_seen",
+                        "path": str(root),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODERAG_REGISTRY_FILE", str(registry))
+    monkeypatch.delenv("CODERAG_SOURCE_ROOT", raising=False)
+    monkeypatch.delenv("SOURCE_ROOT", raising=False)
+
+    graph = GraphResponse(
+        nodes=[
+            {
+                "id": "walkPose",
+                "properties": {
+                    "entity_name": "walkPose",
+                    "entity_type": "FUNCTION",
+                    "file_path": str(puppet),
+                    "start_line": 239,
+                    "end_line": 275,
+                },
+            }
+        ],
+        edges=[],
+    )
+    client = LightRAGClient(base_url="http://fake-source-lines")
+    client.get_knowledge_graph = AsyncMock(return_value=graph)
+    ctx = _ctx("GAME_never_seen", "sess-source-lines")
+    try:
+        with patch.object(server_module, "_get_lightrag_client", return_value=client):
+            result = await server_module.get_source(
+                ctx, entity_name="walkPose", start_line=239, end_line=250
+            )
+    finally:
+        await client.client.aclose()
+
+    assert "error" not in result
+    assert "error_type" not in result
+    assert result["file_path"].endswith("puppet.zig")
+    assert result["start_line"] == 239
+    assert "// line 239" in result["content"]

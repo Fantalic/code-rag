@@ -118,3 +118,34 @@ async def test_exists_in_codebase_uses_module_qualified_fallback():
 
     assert result["exists"] is True
     assert result["entity_name"] == "walkPose"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_name", ["puppet.walkPose", "walkPose"])
+async def test_get_entity_details_depth2_relations_module_qualified(lookup_name):
+    """Regression: depth<3 incoming/outgoing filtering must compare against
+    resolved endpoint names, not the raw caller-provided name."""
+    g = GraphResponse(
+        nodes=[_puppet_node()],
+        edges=[
+            {
+                "source": "main",
+                "target": "walkPose",
+                "properties": {
+                    "source": "main",
+                    "target": "walkPose",
+                    "keywords": "calls",
+                    "description": "main calls walkPose",
+                },
+            }
+        ],
+    )
+    client = LightRAGClient(base_url="http://fake-details")
+    client.get_knowledge_graph = AsyncMock(return_value=g)
+
+    result = await client.get_entity_details(lookup_name, depth=2)
+
+    assert len(result.relations) == 1
+    assert len(result.incoming_relations) == 1
+    assert result.incoming_relations[0].source_entity == "main"
+    assert len(result.outgoing_relations) == 0

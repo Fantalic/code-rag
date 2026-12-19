@@ -1173,8 +1173,11 @@ class LightRAGClient:
                     if kw.strip()
                 )
             ]
-            incoming = [r for r in all_relations if r.target_entity == entity_name]
-            outgoing = [r for r in all_relations if r.source_entity == entity_name]
+            # Compare against the resolved endpoint names, not the raw
+            # caller-provided string: module-qualified lookups (e.g.
+            # "puppet.walkPose") resolve to the node's real id/display name.
+            incoming = [r for r in all_relations if r.target_entity in endpoint_names]
+            outgoing = [r for r in all_relations if r.source_entity in endpoint_names]
 
         if depth == 1:
             all_relations = []
