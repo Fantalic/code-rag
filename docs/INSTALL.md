@@ -12,7 +12,7 @@
 |------|-------------|---------|
 | **Go** | 1.25+ | Builds the `coderag` CLI + C# analyser (only needed to build) |
 | **Docker 24+ or Podman 4+** | | Runs the LightRAG API (`:9621`) and MCP server (`:9622`) |
-| **Ollama** | 0.3+ | Local LLM + embeddings (runs on the host) |
+| **Ollama** (optional) | 0.3+ | Alternative embedding backend (`EMBEDDING_BACKEND=ollama`) + code LLM (runs on the host) |
 | **Git** | any | The watcher uses `git diff HEAD` for change detection |
 
 Check what you already have:
@@ -20,8 +20,13 @@ Check what you already have:
 ```bash
 go version        # go1.25.x or newer
 docker --version  # or: podman --version
-ollama --version
+ollama --version  # optional — only for the ollama backend / code LLM
 ```
+
+> **Embedding server:** the default embedding backend — the host llama.cpp server
+> plus `Qwen3-Embedding-0.6B-Q8_0.gguf` — is installed by the setup wizard into
+> `~/.coderag` (`~/.coderag/llamacpp` and `~/.coderag/models`), so no manual
+> embedding setup is needed unless you choose the `ollama` backend.
 
 > **Windows:** Docker Desktop or Podman Desktop must be installed and running
 > (WSL2 backend; for Podman also `podman machine start`). PowerShell 5.1+, cmd
@@ -30,10 +35,50 @@ ollama --version
 >
 > **Podman:** `podman compose` needs a compose provider (Podman Desktop ships one;
 > otherwise `podman-compose` or `docker-compose` must be installed). Rootless
-> podman reaches host Ollama via `host.docker.internal` thanks to the
-> `extra_hosts: host-gateway` entry in `docker-compose.yml`.
+> podman reaches host services via `host.docker.internal` thanks to the
+> `extra_hosts: host-gateway` entry in `docker-compose.yml`. On Windows (Docker
+> Desktop, Podman, WSL), the setup wizard offers an inbound Windows Firewall rule
+> `coderag llama.cpp embedding server (TCP 1240)` so containers can reach
+> `host.docker.internal:1240`; without it, LightRAG fails with `APITimeoutError`
+> (see §7).
 
-## 2. Ollama models
+## 2. Embedding backend and models
+
+### Default: llama.cpp embedding server
+
+codeRAG uses a host **llama.cpp** embedding server by default
+(`EMBEDDING_BACKEND=llamacpp`), so Ollama is not required. The setup wizard (there is
+no `coderag install` command — the wizard does the installation) downloads the
+llama.cpp build b11960 (on Windows: the CUDA 12.4 x64 zip + the cudart zip) into
+`~/.coderag/llamacpp` and `Qwen3-Embedding-0.6B-Q8_0.gguf` into `~/.coderag/models`
+after you confirm (~1.3 GB).
+
+`coderag start` / `coderag scan` auto-start `llama-server` on `127.0.0.1:1240`
+(`--embedding --pooling last`, alias `qwen3-embedding-0.6b`, dim 1024). It launches
+detached and polls `/health`; the log is at `~/.coderag/logs/llamacpp.log`.
+
+The LightRAG container is configured with:
+
+```dotenv
+EMBEDDING_BINDING=openai
+EMBEDDING_BINDING_HOST=http://host.docker.internal:1240/v1
+EMBEDDING_BINDING_API_KEY=llama
+EMBEDDING_MODEL=qwen3-embedding-0.6b
+EMBEDDING_DIM=1024
+```
+
+Env knobs: `EMBED_PORT` (`1240`), `EMBED_DEVICE` (`CUDA0`; `cpu` disables GPU),
+`EMBED_CONTEXT` (`32768`), `EMBED_ALIAS` (`qwen3-embedding-0.6b`),
+`LLAMA_SERVER_EXE`, `EMBEDDING_MODEL_PATH` (see §6).
+
+### Ollama backend (optional)
+
+Pick Ollama instead with `EMBEDDING_BACKEND=ollama` in `.env` (the setup wizard also
+asks "Embedding backend": `llamacpp` default / `ollama`), together with
+`EMBEDDING_BINDING=ollama`,
+`EMBEDDING_BINDING_HOST=http://host.docker.internal:11434` and
+`EMBEDDING_MODEL=bge-m3:latest`. The optional code LLM below is not part of the
+default llamacpp setup.
 
 There are two kinds of models:
 
@@ -42,7 +87,7 @@ There are two kinds of models:
   they work immediately through your local Ollama (small free-token allowance, needs
   internet + an Ollama account).
 
-### Embeddings (required)
+#### Embeddings (required for the `ollama` backend)
 
 ```bash
 ollama pull bge-m3:latest   # local, ~1.2 GB
@@ -50,7 +95,7 @@ ollama pull bge-m3:latest   # local, ~1.2 GB
 
 `bge-m3` backs every graph read/write — the graph tools don't work without it.
 
-### Code LLM (optional, for `coderag query` + prose ingestion)
+#### Code LLM (optional, for `coderag query` + prose ingestion)
 
 | Model | Kind | Notes |
 |-------|------|-------|
@@ -82,13 +127,19 @@ Both scripts are **interactive wizards** that walk you through:
 
 1. **Container engine** — choose Docker (default) or Podman; the choice is saved
    to `CODERAG_ENGINE` in the repo `.env` and honoured by the `coderag` CLI.
-2. **Prerequisite check** for Git, Go, the chosen engine, and Ollama — anything
-   missing is offered for installation; the engine daemon/compose provider is verified.
-3. **Ollama models** — pick the embedding model (default `bge-m3:latest`; the
-   matching `EMBEDDING_DIM` is filled in automatically for known models) and an
-   optional code LLM for `coderag query` (`none` by default, since the MCP tools
-   don't need one). Models are pulled, and the embedding model is pre-warmed so
-   the first scan doesn't hit LightRAG's worker timeout.
+2. **Prerequisite check** for Git, Go, and the chosen engine — anything missing is
+   offered for installation; the engine daemon/compose provider is verified.
+3. **Embedding backend** — `llamacpp` (default) or `ollama`:
+   - `llamacpp`: confirms the ~1.3 GB download, then installs llama.cpp (b11960) and
+     `Qwen3-Embedding-0.6B-Q8_0.gguf` into `~/.coderag/llamacpp` and
+     `~/.coderag/models`. On Windows the wizard also offers an inbound Windows
+     Firewall rule `coderag llama.cpp embedding server (TCP 1240)` (Any profile) so
+     containers can reach `host.docker.internal:1240`. No Ollama models are pulled.
+   - `ollama`: pick the embedding model (default `bge-m3:latest`; the matching
+     `EMBEDDING_DIM` is filled in automatically for known models) and an optional
+     code LLM for `coderag query` (`none` by default, since the MCP tools don't need
+     one). Models are pulled, and the embedding model is pre-warmed so the first
+     scan doesn't hit LightRAG's worker timeout.
 4. **Build** — `coderag` CLI + C# analyser into the repo root, then the container
    image via your chosen engine.
 5. **PATH** — the repo folder is added so `coderag` works from anywhere.
@@ -111,11 +162,13 @@ Environment triggers work for all three: `CI=1` or `CODERAG_NONINTERACTIVE=1`
 
 Behaviour in unattended mode:
 
-- Engine defaults to `docker`, models to `bge-m3:latest` + no code LLM.
+- Engine defaults to `docker`, embedding backend to `llamacpp` (llama.cpp +
+  `Qwen3-Embedding-0.6B-Q8_0.gguf` download), and no code LLM.
 - Missing tools are installed automatically: **Chocolatey** is preferred when
   present (run from an elevated shell), else **winget** (`--disable-interactivity`),
   else official direct downloads. Existing installations are never removed.
-- The embedding model is pulled and pre-warmed; binaries are built into the repo
+- The embedding server/model is installed (llama.cpp by default; with the `ollama`
+  backend the model is pulled and pre-warmed); binaries are built into the repo
   root; the image is built with the chosen engine; the repo folder is added to PATH.
 - Choices are written to the repo-root `.env` (see below).
 - Exit code `0` on success, non-zero on failure — safe to chain in install scripts.
@@ -130,7 +183,8 @@ All choices persist in the repo-root `.env`:
 
 ```dotenv
 CODERAG_ENGINE=docker          # or podman — read by the coderag CLI
-EMBEDDING_MODEL=bge-m3:latest
+EMBEDDING_BACKEND=llamacpp     # or ollama
+EMBEDDING_MODEL=qwen3-embedding-0.6b  # bge-m3:latest with the ollama backend
 EMBEDDING_DIM=1024
 LLM_MODEL=phi3.5:latest        # only written when a code LLM was chosen
 ```
@@ -234,9 +288,16 @@ re-download nothing once binaries and models are present.
 | Variable | Default | When to change |
 |----------|---------|----------------|
 | `CODERAG_ENGINE` | auto-detect (`docker` → `podman`) | Force the container engine the `coderag` CLI uses for start/stop/logs; set in `.env` by the setup wizard |
-| `OLLAMA_HOST` | `http://host.docker.internal:11434` | Linux with host networking → `http://localhost:11434` |
+| `EMBEDDING_BACKEND` | `llamacpp` | `llamacpp` (default host llama.cpp server) or `ollama` (optional) |
+| `LLAMA_SERVER_EXE` | `~/.coderag/llamacpp/llama-server(.exe)` | Override the llama.cpp `llama-server` binary path |
+| `EMBEDDING_MODEL_PATH` | `~/.coderag/models/Qwen3-Embedding-0.6B-Q8_0.gguf` | Override the GGUF embedding model path |
+| `EMBED_PORT` | `1240` | Port the llama.cpp embedding server listens on (`127.0.0.1:1240`) |
+| `EMBED_DEVICE` | `CUDA0` | `cpu` disables GPU offload |
+| `EMBED_CONTEXT` | `32768` | llama.cpp context size |
+| `EMBED_ALIAS` | `qwen3-embedding-0.6b` | Model alias LightRAG requests from the server |
+| `OLLAMA_HOST` (ollama only) | `http://host.docker.internal:11434` | Linux with host networking → `http://localhost:11434` |
 | `LLM_MODEL` | `phi3.5:latest` | Code LLM for `coderag query` / prose ingestion — any local model you pulled, or an Ollama cloud model (e.g. `qwen3-coder:480b-cloud`, free tokens) |
-| `EMBEDDING_MODEL` | `bge-m3:latest` | Keep unless you swap embedding models |
+| `EMBEDDING_MODEL` | `qwen3-embedding-0.6b` (llamacpp) / `bge-m3:latest` (ollama) | Keep unless you swap embedding models |
 | `EMBEDDING_DIM` | `1024` | Must match the embedding model |
 | `LIGHTRAG_URL` | `http://localhost:9621` | Custom LightRAG deployment |
 | `DEBOUNCE_SECONDS` | `0.5` | Higher = fewer re-analyses, slower feedback |
@@ -244,8 +305,8 @@ re-download nothing once binaries and models are present.
 
 Set them in your shell before running `coderag`, or in a `.env` file at the repo
 root. The repo `.env` is read by the CLI (engine selection) and is copied next to
-the generated compose file, so compose picks up `OLLAMA_HOST`/model vars even when
-you call `coderag` from a different folder.
+the generated compose file, so compose picks up `OLLAMA_HOST`/embedding/model vars even
+when you call `coderag` from a different folder.
 
 ### WSL / Taiji_RAG quick start (verified)
 
@@ -268,10 +329,11 @@ export PYTHON_ANALYSER_PATH=/mnt/e/_dev/_Projects/code-lightrag/coderag/cli/anal
 default empty workspace and the graph looks empty. `WORKSPACE_BIND` is both the
 container mount and the `SOURCE_ROOT` used by `get_source`.
 
-The WSL override uses a host-side llama.cpp embedding server at
-`http://host.docker.internal:8081/v1` with `qwen3-embedding-0.6b` (dim 1024). It must
-be started with `--embedding --pooling last -c 32768`; Qwen3 embeddings use the last
-token, and llama.cpp rejects OpenAI-compatible requests when pooling is `none`.
+The default host llama.cpp embedding server on `:1240` (`qwen3-embedding-0.6b`, dim
+1024) is auto-managed by `coderag start` / `coderag scan`, so the old `:8081` override
+is no longer required for embedding. The server runs with
+`--embedding --pooling last -c 32768`; Qwen3 embeddings use the last token, and
+llama.cpp rejects OpenAI-compatible requests when pooling is `none`.
 
 ## 7. Troubleshooting
 
@@ -311,13 +373,26 @@ sh scripts/dev/diag_ollama.sh
 ### Slow first scan / "worker timeout"
 
 The first embedding of a freshly loaded model can take ~35 s (cold load). LightRAG's
-worker timeout is 60 s. Either wait for the scan to warm up, or pre-warm the model:
+worker timeout is 60 s. With the default `llamacpp` backend, check the embedding
+server's health and log:
 
 ```bash
-curl -X POST http://localhost:11434/api/embeddings \
-  -H "Content-Type: application/json" \
-  -d '{"model":"bge-m3","input":"warmup"}'
+curl http://127.0.0.1:1240/health
+cat ~/.coderag/logs/llamacpp.log
 ```
+
+- On **Windows** (Docker Desktop / Podman / WSL), the setup wizard offers an inbound
+  Windows Firewall rule `coderag llama.cpp embedding server (TCP 1240)` (Any profile)
+  so containers can reach `host.docker.internal:1240`. Without it — or if a
+  public-profile block rule exists for the `llama-server` exe — LightRAG fails with
+  `APITimeoutError`.
+- With the `ollama` backend, wait for the scan to warm up or pre-warm the model:
+
+  ```bash
+  curl -X POST http://localhost:11434/api/embeddings \
+    -H "Content-Type: application/json" \
+    -d '{"model":"bge-m3","input":"warmup"}'
+  ```
 
 ### `coderag scan` says "no .sln file found"
 

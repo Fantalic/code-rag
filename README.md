@@ -61,11 +61,12 @@ The **interactive wizard** asks you a handful of questions (ENTER accepts the de
 | Question | Default | What happens |
 |---|---|---|
 | Container engine? | `docker` | Pick `docker` or `podman` — saved to `.env`, honoured by the CLI |
-| Install missing tools? | yes | Checks Git, Go, your engine, Ollama; offers to install whatever is absent |
-| Embedding model? | `bge-m3:latest` | Pulled via Ollama; matching dimension auto-detected. Required — powers every graph operation |
-| Code LLM? | none | Optional, only for `coderag query` + prose ingestion (`phi3.5:latest`, an Ollama cloud model, or any local model) |
+| Install missing tools? | yes | Checks Git, Go, your engine (Ollama only matters for the `ollama` backend / code LLM); offers to install whatever is absent |
+| Embedding backend? | `llamacpp` | Default downloads llama.cpp + Qwen3-Embedding-0.6B into `~/.coderag` (~1.3 GB); pick `ollama` to use Ollama instead |
+| Embedding model? | `bge-m3:latest` (ollama only) | Asked only for the `ollama` backend — pulled via Ollama; matching dimension auto-detected. Required — powers every graph operation |
+| Code LLM? | none | Optional, only for `coderag query` + prose ingestion (`phi3.5:latest`, an Ollama cloud model, or any local model); not part of the default llamacpp setup |
 
-Then it builds both Go binaries into the repo root, builds the container image with your chosen engine, adds `coderag` to your PATH, and pre-warms the embedding model so the first scan is fast.
+Then it builds both Go binaries into the repo root, builds the container image with your chosen engine, adds `coderag` to your PATH, and installs the embedding server + model (llama.cpp + Qwen3-Embedding-0.6B by default, or pulls the Ollama model) so the first scan is fast.
 
 **Unattended install** (agents, CI, package managers) — no prompts, all defaults, exit code `0` on success:
 
@@ -96,7 +97,7 @@ coderag mcp .      # bridge for your AI agent (session workspace)
 coderag query "How does checkout work?"
 ```
 
-Requirements: Go 1.25+, Docker 24+ or Podman 4+, Ollama 0.3+.  
+Requirements: Go 1.25+, Docker 24+ or Podman 4+, Ollama 0.3+ optional for the `ollama` embedding backend / query LLM.  
 Full setup & troubleshooting → [`docs/INSTALL.md`](docs/INSTALL.md)
 
 ---
@@ -114,10 +115,10 @@ C# (.sln) / Zig (build.zig) / Python (.py)
                            │
               ┌────────────┼────────────┐
               ▼            ▼            ▼
-         ┌────────┐   ┌────────┐   ┌────────┐
-         │ Web UI │   │ MCP    │   │ Ollama │
-         │        │   │ Server │   │ (host) │
-         └────────┘   └────────┘   └────────┘
+         ┌────────┐   ┌────────┐   ┌───────────┐
+         │ Web UI │   │ MCP    │   │ llama.cpp │
+         │        │   │ Server │   │ (host)    │
+         └────────┘   └────────┘   └───────────┘
 ```
 
 Deep dive → [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
@@ -142,7 +143,8 @@ Deep dive → [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - **Go** — CLI, C#/Zig analysers, file watcher, MCP bridge
 - **Python 3** — stdlib `ast` analyser for Python projects, LightRAG runtime
 - **Docker / Podman** — Containerized MCP server + graph backend
-- **Ollama** — Local LLM + embeddings
+- **llama.cpp** — Host embedding server (`llama-server` on `:1240`, Qwen3-Embedding-0.6B, auto-started by `coderag start`/`scan`)
+- **Ollama** — Optional: alternative embedding backend (`EMBEDDING_BACKEND=ollama`) + local code LLM
 
 Built on [LightRAG](https://github.com/HKUDS/LightRAG) (MIT) and [MCP](https://modelcontextprotocol.io/) (MIT).
 

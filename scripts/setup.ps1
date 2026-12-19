@@ -271,6 +271,116 @@ function Install-Engine {
     Write-OK "$Engine daemon is running"
 }
 
+# Download a URL to a local file. Prefers curl.exe (progress, retries) and
+# falls back to Invoke-WebRequest when curl is not available.
+function Save-RemoteFile {
+    param([string]$Url, [string]$OutFile)
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -L --fail --retry 3 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) {
+            throw "curl.exe failed with exit code $LASTEXITCODE for $Url"
+        }
+    } else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile
+    }
+}
+
+# Installs the default embedding backend: llama.cpp's llama-server.exe (CUDA
+# build) plus the Qwen3-Embedding-0.6B GGUF model under ~/.coderag. Also
+# offers the inbound firewall rule containers need to reach port 1240.
+function Install-LlamaCpp {
+    $llamaDir  = Join-Path $env:USERPROFILE ".coderag\llamacpp"
+    $modelDir  = Join-Path $env:USERPROFILE ".coderag\models"
+    $modelFile = "Qwen3-Embedding-0.6B-Q8_0.gguf"
+    $serverExe = Join-Path $llamaDir "llama-server.exe"
+    $modelPath = Join-Path $modelDir $modelFile
+
+    if ((Test-Path $serverExe) -and (Test-Path $modelPath)) {
+        Write-OK "llama.cpp embedding server already installed: $serverExe"
+    } else {
+        if (-not (Ask-YesNo "Install llama.cpp embedding server + Qwen3-Embedding-0.6B model (~1.3 GB download) now?" $true)) {
+            Write-Err "codeRAG's default embedding backend needs llama.cpp. Re-run and accept, or choose the ollama backend."
+            exit 1
+        }
+        New-Item -ItemType Directory -Force -Path $llamaDir | Out-Null
+        New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+
+        # llama-server.exe + CUDA runtime DLLs, extracted flat into $llamaDir.
+        if (-not (Test-Path $serverExe)) {
+            $tmp = Join-Path $env:TEMP "coderag-llamacpp"
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+            $zips = @(
+                @{ Name = "llama";  Url = "https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-win-cuda-12.4-x64.zip" },
+                @{ Name = "cudart"; Url = "https://github.com/ggml-org/llama.cpp/releases/download/b11960/cudart-llama-bin-win-cuda-12.4-x64.zip" }
+            )
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            foreach ($z in $zips) {
+                $zipPath = Join-Path $tmp ($z.Name + ".zip")
+                $subdir  = Join-Path $tmp ($z.Name + "-extracted")
+                Write-Info "Downloading $($z.Url) ..."
+                try {
+                    Save-RemoteFile -Url $z.Url -OutFile $zipPath
+                    if (Test-Path $subdir) { Remove-Item -Recurse -Force $subdir -ErrorAction SilentlyContinue }
+                    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $subdir)
+                    Get-ChildItem -Path $subdir -Recurse -File | ForEach-Object {
+                        Copy-Item -Force -Path $_.FullName -Destination (Join-Path $llamaDir $_.Name)
+                    }
+                } catch {
+                    Write-Err "llama.cpp download/extract failed ($($_.Exception.Message))"
+                    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+                    exit 1
+                }
+            }
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            if (-not (Test-Path $serverExe)) {
+                Write-Err "llama-server.exe missing after install -- expected $serverExe"
+                exit 1
+            }
+        }
+
+        # Embedding model GGUF; download to .part first so a partial file never
+        # looks like a complete model on a re-run.
+        if (-not (Test-Path $modelPath)) {
+            $partPath = "$modelPath.part"
+            $modelUrl = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/$modelFile"
+            Write-Info "Downloading embedding model (~1.3 GB): $modelUrl ..."
+            try {
+                Save-RemoteFile -Url $modelUrl -OutFile $partPath
+                Move-Item -Force -Path $partPath -Destination $modelPath
+            } catch {
+                Write-Err "Embedding model download failed ($($_.Exception.Message))"
+                Remove-Item -Force -Path $partPath -ErrorAction SilentlyContinue
+                exit 1
+            }
+        }
+    }
+
+    # Containers (Podman/WSL) reach the Windows-hosted llama-server through
+    # host.docker.internal -> needs an inbound allow rule for TCP 1240.
+    $ruleName = "coderag llama.cpp embedding server (TCP 1240)"
+    $rule = $null
+    try { $rule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue } catch { $rule = $null }
+    if (-not $rule) {
+        if (Ask-YesNo "Add Windows Firewall rule allowing containers to reach the embedding server on TCP 1240?" $true) {
+            if (Test-Admin) {
+                New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 1240 -Profile Any -Description "Allows Podman/Docker containers to reach the host llama.cpp embedding server used by codeRAG" | Out-Null
+                Write-OK "Windows Firewall rule added: $ruleName"
+            } else {
+                Write-Warn "Not elevated -- run this in an elevated PowerShell to allow containers to reach port 1240:"
+                Write-Host "  New-NetFirewallRule -DisplayName `"$ruleName`" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 1240 -Profile Any -Description `"Allows Podman/Docker containers to reach the host llama.cpp embedding server used by codeRAG`""
+            }
+        } else {
+            Write-Warn "Skipping firewall rule -- containers may not reach the embedding server on TCP 1240."
+        }
+    }
+
+    Write-OK "llama.cpp embedding server installed: $serverExe"
+    Write-OK "Embedding model installed: $modelPath"
+}
+
 function Install-Ollama {
     if (Get-Command ollama -ErrorAction SilentlyContinue) {
         Write-OK "Ollama found"
@@ -400,8 +510,8 @@ Write-Host "=======================================" -ForegroundColor Cyan
 Write-Host "  codeRAG Setup"                        -ForegroundColor Cyan
 Write-Host "=======================================" -ForegroundColor Cyan
 Write-Host ""
-Write-Host " This wizard installs prerequisites, pulls Ollama models,"
-Write-Host " builds the coderag CLI and configures the repo .env."
+Write-Host " This wizard installs prerequisites, sets up the embedding backend"
+Write-Host " (llama.cpp or Ollama), builds the coderag CLI and configures the repo .env."
 if (-not $CI) { Write-Host " Press ENTER to accept the [default] answers."; }
 Write-Host ""
 
@@ -419,21 +529,39 @@ Install-Go
 Write-Host ""
 Install-Engine -Engine $ENGINE
 Write-Host ""
-Install-Ollama
-Write-Host ""
 
-# Q2/Q3: Ollama models
-$embedModel = Ask "Embedding model" "bge-m3:latest" "required by every graph operation"
-$embedDim = Get-EmbeddingDim -Model $embedModel
-if ($embedDim -eq "") {
-    $embedDim = Ask "Embedding dimension for '$embedModel'" "1024" "must match the model!"
+# Q2: embedding backend (llama.cpp is the default, Ollama stays selectable)
+$backendInput = Ask "Embedding backend" "llamacpp" "llamacpp|ollama"
+while ($backendInput -notin @("llamacpp", "ollama")) {
+    $backendInput = Ask "Please type 'llamacpp' or 'ollama'" "llamacpp"
 }
-$llmAnswer = Ask "Code LLM for 'coderag query'" "none" "phi3.5:latest | qwen3-coder:480b-cloud | none | <custom>"
-if (-not $llmAnswer) { $llmAnswer = "none" }
+$EMBED_BACKEND = $backendInput.ToLower()
+Write-OK "Embedding backend: $EMBED_BACKEND"
 Write-Host ""
 
-Pull-Models -EmbedModel $embedModel -EmbedDim $embedDim -LlmModel $llmAnswer
-Write-Host ""
+if ($EMBED_BACKEND -eq "llamacpp") {
+    Install-LlamaCpp
+    Write-Host ""
+    $embedModel = "qwen3-embedding-0.6b"
+    $embedDim = "1024"
+    $llmAnswer = "none"
+} else {
+    Install-Ollama
+    Write-Host ""
+
+    # Q3/Q4: Ollama models
+    $embedModel = Ask "Embedding model" "bge-m3:latest" "required by every graph operation"
+    $embedDim = Get-EmbeddingDim -Model $embedModel
+    if ($embedDim -eq "") {
+        $embedDim = Ask "Embedding dimension for '$embedModel'" "1024" "must match the model!"
+    }
+    $llmAnswer = Ask "Code LLM for 'coderag query'" "none" "phi3.5:latest | qwen3-coder:480b-cloud | none | <custom>"
+    if (-not $llmAnswer) { $llmAnswer = "none" }
+    Write-Host ""
+
+    Pull-Models -EmbedModel $embedModel -EmbedDim $embedDim -LlmModel $llmAnswer
+    Write-Host ""
+}
 
 Build-CodeRAG
 Write-Host ""
@@ -444,10 +572,19 @@ Add-ToPath
 # Persist the wizard's choices in the repo-root .env. The Go CLI reads
 # CODERAG_ENGINE from here; docker compose picks up the model vars via .env.
 Set-EnvKey "CODERAG_ENGINE" $ENGINE
+Set-EnvKey "EMBEDDING_BACKEND" $EMBED_BACKEND
 Set-EnvKey "EMBEDDING_MODEL" $embedModel
 Set-EnvKey "EMBEDDING_DIM" $embedDim
-if ($llmAnswer -and $llmAnswer -ne "none") {
-    Set-EnvKey "LLM_MODEL" $llmAnswer
+if ($EMBED_BACKEND -eq "llamacpp") {
+    Set-EnvKey "EMBEDDING_BINDING" "openai"
+    Set-EnvKey "EMBEDDING_BINDING_HOST" "http://host.docker.internal:1240/v1"
+    Set-EnvKey "EMBEDDING_BINDING_API_KEY" "llama"
+} else {
+    Set-EnvKey "EMBEDDING_BINDING" "ollama"
+    Set-EnvKey "EMBEDDING_BINDING_HOST" "http://host.docker.internal:11434"
+    if ($llmAnswer -and $llmAnswer -ne "none") {
+        Set-EnvKey "LLM_MODEL" $llmAnswer
+    }
 }
 Write-OK "Settings written to $ROOT\.env"
 
@@ -457,7 +594,7 @@ Write-Host "  Setup Complete!"                      -ForegroundColor Cyan
 Write-Host "=======================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Engine:         $ENGINE"
-Write-Host "  Embedding:      $embedModel (dim $embedDim)"
+Write-Host "  Embedding:      $EMBED_BACKEND - $embedModel (dim $embedDim)"
 if ($llmAnswer -and $llmAnswer -ne "none") { Write-Host "  Code LLM:       $llmAnswer" }
 Write-Host "  coderag CLI:    $ROOT\coderag\cli\coderag.exe"
 Write-Host "  LightRAG API:   http://localhost:9621"

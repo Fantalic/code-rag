@@ -27,7 +27,10 @@ Two kinds of processes:
 - `lightrag-server` — the graph + vector store, the REST API, and the WebUI.
 - `coderag-mcp` — the 10 MCP tools over SSE.
 
-**Ollama** runs on the host and is reached by LightRAG over HTTP.
+**llama.cpp** runs on the host as the default embedding server (`llama-server` on
+`127.0.0.1:1240`, auto-started by `coderag start` / `coderag scan`) and is reached by
+LightRAG over HTTP through the OpenAI-compatible `/v1` API. **Ollama** is optional —
+the query LLM, or the embedding backend with `EMBEDDING_BACKEND=ollama`.
 
 ## 2. Data flow: how a `.cs` file becomes graph nodes
 
@@ -52,15 +55,23 @@ with Ollama. This is opt-in and only for prose.
 | Component | Runs on | Because |
 |-----------|---------|---------|
 | `coderag` CLI | host | fsnotify needs low latency; the analyser spawns subprocesses; the MCP bridge connects host agents |
-| LightRAG API | Docker | long-running service; containerization = isolation + reproducible env |
+| LightRAG API | Docker or Podman | long-running service; containerization = isolation + reproducible env |
 | MCP server | host | one FastMCP process serves all bridge sessions; workspace state is per session |
-| WebUI | Docker | served by LightRAG's static files |
-| Ollama | host | GPU access is simplest without GPU passthrough |
+| WebUI | Docker or Podman | served by LightRAG's static files |
+| llama.cpp embedding server | host | GPU access is simplest without GPU passthrough; auto-started on `:1240` by `coderag start`/`scan` |
+| Ollama (optional) | host | Alternative embedding backend (`EMBEDDING_BACKEND=ollama`) + code LLM; GPU access is simplest without GPU passthrough |
 
 By default `coderag start` detaches a child process, stores its PID under
 `~/.coderag/run/`, streams output to `~/.coderag/logs/start.log`, and
 `start.mcp` controls whether `ensureMCP` launches the host MCP server alongside
 the watcher.
+
+The container engine is selected by `CODERAG_ENGINE` (`docker` or `podman`);
+`engine.go:resolveEngine` also reads the repo `.env` and auto-detects an installed
+engine. Every compose call goes through `engine.go:composeCmd`, so start/stop/logs
+work unchanged with either runtime. On Windows, Podman needs a running
+`podman machine` and a compose provider; set `PODMAN_COMPOSE_PROVIDER=podman-compose`
+to avoid Docker Desktop's compose binary winning provider selection.
 
 `coderag mcp <dir>` sends the project workspace in the `X-Coderag-Workspace` SSE
 header. The MCP server stores it by `session_id` and forwards it on every LightRAG
@@ -154,9 +165,12 @@ code-lightrag/
 
 | Service | Port | Notes |
 |---------|------|-------|
-| LightRAG API + WebUI | 9621 | `GET /health` for liveness |
-| MCP SSE | 9622 | `GET /sse` + `POST /messages/?session_id=…` |
-| Ollama | 11434 | host, not Docker |
+| LightRAG API + WebUI | 9621 | `GET /health` for liveness; published by Docker/Podman |
+| MCP SSE | 9622 | `GET /sse` + `POST /messages/?session_id=…`; host Python server |
+| Workspace proxy | 9623 | host Go proxy; applies `X-Coderag-Workspace` before forwarding to LightRAG |
+| Workspace UI | 9624 | host Go UI; `coderag ui serve <workspace>` |
+| llama.cpp embedding server | 1240 | host, not Docker/Podman; OpenAI-compatible `/v1/embeddings` |
+| Ollama (optional) | 11434 | host, not Docker/Podman; only for `EMBEDDING_BACKEND=ollama` / code LLM |
 
 ---
 

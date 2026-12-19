@@ -296,6 +296,15 @@ func ensureMCP(ctx context.Context, workspace string) error {
 
 	// MCP not reachable — launch the host-side Python MCP server detached.
 	// It serves all sessions and contacts LightRAG over HTTP at localhost:9621.
+	if err := settings.EnsureRuntimeDirs(); err != nil {
+		return fmt.Errorf("ensure runtime dirs: %w", err)
+	}
+	logPath := settings.PathMCPLog()
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("open mcp log: %w", err)
+	}
+
 	interp := os.Getenv("PYTHON_PATH")
 	if interp == "" {
 		interp = "python"
@@ -306,15 +315,21 @@ func ensureMCP(ctx context.Context, workspace string) error {
 		"MCP_HOST=127.0.0.1",
 		"MCP_PORT=9622",
 	)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if runtime.GOOS == "windows" {
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008} // DETACHED_PROCESS
 	}
 	proc.HideWindow(cmd)
+	if !quietMode {
+		log.Printf("Starting host MCP SSE (log: %s)", logPath)
+	}
 	if err := cmd.Start(); err != nil {
+		logFile.Close()
 		return fmt.Errorf("launch host MCP: %w", err)
 	}
+	// Child owns the handle now.
+	logFile.Close()
 
 	// Poll localhost:9622/health until healthy or timeout (60 s).
 	s := spinner.New(spinner.CharSets[11], 100*time.Millisecond)
@@ -334,7 +349,11 @@ func ensureMCP(ctx context.Context, workspace string) error {
 			if !quietMode {
 				s.Stop()
 			}
-			return fmt.Errorf("timeout waiting for host MCP at http://127.0.0.1:9622/health")
+			tail := strings.TrimSpace(tailFile(logPath, 4000))
+			if tail != "" {
+				return fmt.Errorf("timeout waiting for host MCP at http://127.0.0.1:9622/health (log %s):\n%s", logPath, tail)
+			}
+			return fmt.Errorf("timeout waiting for host MCP at http://127.0.0.1:9622/health (log %s)", logPath)
 		case <-ticker.C:
 			req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:9622/health", nil)
 			resp, err := http.DefaultClient.Do(req)
@@ -350,6 +369,29 @@ func ensureMCP(ctx context.Context, workspace string) error {
 			}
 		}
 	}
+}
+
+func tailFile(path string, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	size := st.Size()
+	if size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // lightRAGWorkspace returns the workspace reported by a healthy LightRAG
@@ -379,6 +421,12 @@ func lightRAGWorkspace(ctx context.Context) (string, bool) {
 }
 
 func ensureLightRAG(ctx context.Context, workspace string) error {
+	// Keep the embedding endpoint alive even if LightRAG is already running;
+	// scans/query fail with worker timeouts when the embedder is down.
+	if err := ensureLlamaEmbedding(ctx); err != nil {
+		return fmt.Errorf("ensure llama.cpp embedding server: %w", err)
+	}
+
 	active, healthy := lightRAGWorkspace(ctx)
 	if healthy {
 		if !quietMode {
@@ -398,7 +446,7 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 	}
 
 	upCmd := composeCmd(ctx, "-f", composeFile, "up", "-d")
-	upCmd.Env = append(os.Environ(), "WORKSPACE="+workspace)
+	upCmd.Env = append(os.Environ(), append([]string{"WORKSPACE=" + workspace}, embeddingComposeEnv()...)...)
 	if err := upCmd.Run(); err != nil {
 		return fmt.Errorf("docker compose failed: %w", err)
 	}
@@ -432,6 +480,39 @@ func ensureLightRAG(ctx context.Context, workspace string) error {
 				return nil
 			}
 		}
+	}
+}
+
+// embeddingComposeEnv returns the environment compose needs to bind LightRAG
+// to the selected embedding backend: llama.cpp's OpenAI-compatible endpoint
+// by default, or Ollama when EMBEDDING_BACKEND=ollama.
+func embeddingComposeEnv() []string {
+	if embeddingBackend() == "ollama" {
+		host := os.Getenv("OLLAMA_HOST")
+		if host == "" {
+			host = "http://host.docker.internal:11434"
+		}
+		model := os.Getenv("EMBEDDING_MODEL")
+		if model == "" {
+			model = "bge-m3:latest"
+		}
+		dim := os.Getenv("EMBEDDING_DIM")
+		if dim == "" {
+			dim = "1024"
+		}
+		return []string{
+			"EMBEDDING_BINDING=ollama",
+			"EMBEDDING_BINDING_HOST=" + host,
+			"EMBEDDING_MODEL=" + model,
+			"EMBEDDING_DIM=" + dim,
+		}
+	}
+	return []string{
+		"EMBEDDING_BINDING=openai",
+		fmt.Sprintf("EMBEDDING_BINDING_HOST=http://host.docker.internal:%d/v1", embeddingPort()),
+		"EMBEDDING_BINDING_API_KEY=llama",
+		"EMBEDDING_MODEL=" + embeddingAlias(),
+		"EMBEDDING_DIM=1024",
 	}
 }
 
@@ -987,6 +1068,11 @@ func mcpCmd(c *cli.Context) error {
 		return err
 	}
 	ctx := context.Background()
+	// A new agent session starts here: make sure LightRAG and the embedding
+	// server are up before the MCP bridge connects clients.
+	if err := ensureLightRAG(ctx, ws); err != nil {
+		return fmt.Errorf("failed to ensure LightRAG: %w", err)
+	}
 	if err := ensureMCP(ctx, ws); err != nil {
 		return fmt.Errorf("failed to ensure MCP services: %w", err)
 	}

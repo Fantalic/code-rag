@@ -213,6 +213,79 @@ install_ollama() {
         warn "Ollama may need a new shell to appear in PATH."
 }
 
+# Downloads the llama.cpp server binary and the Qwen3-Embedding-0.6B GGUF model
+# into $HOME/.coderag, where the Go CLI expects to find them.
+install_llamacpp() {
+    local llama_dir="$HOME/.coderag/llamacpp"
+    local model_dir="$HOME/.coderag/models"
+    local model_file="Qwen3-Embedding-0.6B-Q8_0.gguf"
+
+    if [ -f "$llama_dir/llama-server" ] && [ -f "$model_dir/$model_file" ]; then
+        ok "llama.cpp embedding server found: $llama_dir/llama-server"
+        return 0
+    fi
+
+    if ! ask_yesno "Install llama.cpp embedding server + Qwen3-Embedding-0.6B model (~1.3 GB download) now?" y; then
+        err "codeRAG needs the llama.cpp embedding server. Install it manually into $llama_dir and re-run."
+        exit 1
+    fi
+
+    mkdir -p "$llama_dir" "$model_dir"
+
+    # llama-server binary (skipped when already present).
+    if [ ! -f "$llama_dir/llama-server" ]; then
+        local url=""
+        case "$(uname)" in
+            Linux)  url="https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-ubuntu-x64.tar.gz" ;;
+            Darwin) url="https://github.com/ggml-org/llama.cpp/releases/download/b11960/llama-b11960-bin-macos-arm64.tar.gz" ;;
+            *)
+                err "Unsupported OS for automatic llama.cpp install; download llama-server manually into $llama_dir"
+                exit 1
+                ;;
+        esac
+
+        info "Installing llama.cpp embedding server (llama-server) ..."
+        local tmp_tar tmp_dir
+        tmp_tar="$(mktemp)"
+        tmp_dir="$(mktemp -d)"
+        if ! curl -fL --retry 3 -o "$tmp_tar" "$url"; then
+            rm -f "$tmp_tar"
+            rm -rf "$tmp_dir"
+            err "Failed to download llama.cpp from $url"
+            exit 1
+        fi
+        if ! tar -xzf "$tmp_tar" -C "$tmp_dir"; then
+            rm -f "$tmp_tar"
+            rm -rf "$tmp_dir"
+            err "Failed to extract llama.cpp archive"
+            exit 1
+        fi
+        # Flatten every regular file (binaries + shared libs) into $llama_dir.
+        find "$tmp_dir" -type f -exec cp -f {} "$llama_dir/" \;
+        rm -f "$tmp_tar"
+        rm -rf "$tmp_dir"
+        if [ ! -f "$llama_dir/llama-server" ]; then
+            err "llama-server not found after extracting $url"
+            exit 1
+        fi
+        chmod +x "$llama_dir/llama-server" 2>/dev/null || true
+    fi
+
+    # Embedding model weights (skipped when already present).
+    if [ ! -f "$model_dir/$model_file" ]; then
+        info "Downloading $model_file ..."
+        if ! curl -fL --retry 3 -o "$model_dir/$model_file.part" \
+            "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf"; then
+            rm -f "$model_dir/$model_file.part"
+            err "Failed to download $model_file from Hugging Face"
+            exit 1
+        fi
+        mv -f "$model_dir/$model_file.part" "$model_dir/$model_file"
+    fi
+
+    ok "llama.cpp embedding server installed: $llama_dir/llama-server"
+}
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -320,7 +393,7 @@ echo "======================================="
 echo "  codeRAG Setup"
 echo "======================================="
 echo ""
-echo " This wizard installs prerequisites, pulls Ollama models,"
+echo " This wizard installs prerequisites, the embedding backend and model,"
 echo " builds the coderag CLI and configures the repo .env."
 if [ -z "$CI" ]; then echo " Press ENTER to accept the [default] answers."; fi
 echo ""
@@ -336,18 +409,34 @@ ok "Container engine: $ENGINE"
 install_git
 install_go
 install_engine "$ENGINE"
-install_ollama
 
-# Q2/Q3: Ollama models
-EMBED_MODEL="$(ask "Embedding model" "bge-m3:latest" "required by every graph operation")"
-EMBED_DIM="$(embedding_dim_for "$EMBED_MODEL")"
-if [ -z "$EMBED_DIM" ]; then
-    EMBED_DIM="$(ask "Embedding dimension for '$EMBED_MODEL'" "1024" "must match the model!")"
+EMBED_BACKEND="$(ask "Embedding backend" "llamacpp" "llamacpp|ollama")"
+EMBED_BACKEND="$(printf '%s' "$EMBED_BACKEND" | tr '[:upper:]' '[:lower:]')"
+while [ "$EMBED_BACKEND" != "llamacpp" ] && [ "$EMBED_BACKEND" != "ollama" ]; do
+    EMBED_BACKEND="$(ask "Please type 'llamacpp' or 'ollama'" "llamacpp")"
+    EMBED_BACKEND="$(printf '%s' "$EMBED_BACKEND" | tr '[:upper:]' '[:lower:]')"
+done
+ok "Embedding backend: $EMBED_BACKEND"
+
+if [ "$EMBED_BACKEND" = "llamacpp" ]; then
+    install_llamacpp
+    EMBED_MODEL="qwen3-embedding-0.6b"
+    EMBED_DIM="1024"
+    LLM_ANSWER="none"
+else
+    install_ollama
+
+    # Q2/Q3: Ollama models
+    EMBED_MODEL="$(ask "Embedding model" "bge-m3:latest" "required by every graph operation")"
+    EMBED_DIM="$(embedding_dim_for "$EMBED_MODEL")"
+    if [ -z "$EMBED_DIM" ]; then
+        EMBED_DIM="$(ask "Embedding dimension for '$EMBED_MODEL'" "1024" "must match the model!")"
+    fi
+    LLM_ANSWER="$(ask "Code LLM for 'coderag query'" "none" "phi3.5:latest | qwen3-coder:480b-cloud | none | <custom>")"
+    LLM_ANSWER="${LLM_ANSWER:-none}"
+
+    pull_models "$EMBED_MODEL" "$EMBED_DIM" "$LLM_ANSWER"
 fi
-LLM_ANSWER="$(ask "Code LLM for 'coderag query'" "none" "phi3.5:latest | qwen3-coder:480b-cloud | none | <custom>")"
-LLM_ANSWER="${LLM_ANSWER:-none}"
-
-pull_models "$EMBED_MODEL" "$EMBED_DIM" "$LLM_ANSWER"
 
 build_coderag
 build_images "$ENGINE"
@@ -356,9 +445,20 @@ add_to_path
 # Persist the wizard's choices in the repo-root .env. The Go CLI reads
 # CODERAG_ENGINE from here; docker/podman compose picks up the model vars via .env.
 set_env_key "CODERAG_ENGINE" "$ENGINE"
+set_env_key "EMBEDDING_BACKEND" "$EMBED_BACKEND"
 set_env_key "EMBEDDING_MODEL" "$EMBED_MODEL"
 set_env_key "EMBEDDING_DIM" "$EMBED_DIM"
-[ "$LLM_ANSWER" != "none" ] && set_env_key "LLM_MODEL" "$LLM_ANSWER"
+if [ "$EMBED_BACKEND" = "llamacpp" ]; then
+    set_env_key "EMBEDDING_BINDING" "openai"
+    set_env_key "EMBEDDING_BINDING_HOST" "http://host.docker.internal:1240/v1"
+    set_env_key "EMBEDDING_BINDING_API_KEY" "llama"
+else
+    set_env_key "EMBEDDING_BINDING" "ollama"
+    set_env_key "EMBEDDING_BINDING_HOST" "http://host.docker.internal:11434"
+    if [ "$LLM_ANSWER" != "none" ]; then
+        set_env_key "LLM_MODEL" "$LLM_ANSWER"
+    fi
+fi
 ok "Settings written to $ROOT/.env"
 
 echo ""
@@ -367,7 +467,7 @@ echo "  Setup Complete!"
 echo "======================================="
 echo ""
 echo "  Engine:         $ENGINE"
-echo "  Embedding:      $EMBED_MODEL (dim $EMBED_DIM)"
+echo "  Embedding:      $EMBED_BACKEND - $EMBED_MODEL (dim $EMBED_DIM)"
 [ "$LLM_ANSWER" != "none" ] && echo "  Code LLM:       $LLM_ANSWER"
 echo "  coderag CLI:    $ROOT/coderag/cli/coderag"
 echo "  LightRAG API:   http://localhost:9621"

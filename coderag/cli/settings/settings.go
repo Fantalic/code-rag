@@ -78,9 +78,29 @@ func PathStartLog() string {
 	return filepath.Join(ConfigDir(), "logs", "start.log")
 }
 
+// PathMCPLog returns the path to the host MCP server log.
+func PathMCPLog() string {
+	return filepath.Join(ConfigDir(), "logs", "mcp.log")
+}
+
 // PathStartPID returns the path to the background start PID file.
 func PathStartPID() string {
 	return filepath.Join(ConfigDir(), "run", "start.pid")
+}
+
+// PathLlamaLog returns the path to the llama.cpp embedding server log.
+func PathLlamaLog() string {
+	return filepath.Join(ConfigDir(), "logs", "llamacpp.log")
+}
+
+// PathLlamaDir returns the directory where the llama.cpp server is installed.
+func PathLlamaDir() string {
+	return filepath.Join(ConfigDir(), "llamacpp")
+}
+
+// PathModelsDir returns the directory where local embedding models are stored.
+func PathModelsDir() string {
+	return filepath.Join(ConfigDir(), "models")
 }
 
 // EnsureRuntimeDirs creates the log and run directories if they do not exist.
