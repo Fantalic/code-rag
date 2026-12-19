@@ -54,3 +54,42 @@ func TestEnvOverrides(t *testing.T) {
 		t.Errorf("expected env override to set both true, got Background=%v, MCP=%v", cfg.Start.Background, cfg.Start.MCP)
 	}
 }
+
+func TestWSLFileValues(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	data := `{"wsl":{"defaultUser":"root","autoMemoryReclaim":"gradual"}}`
+	if err := os.WriteFile(configPath, []byte(data), 0644); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	t.Setenv("CODERAG_CONFIG_FILE", configPath)
+	t.Setenv("CODERAG_WSL_DEFAULT_USER", "")
+	t.Setenv("CODERAG_WSL_AUTO_MEMORY_RECLAIM", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.WSL.DefaultUser != "root" || cfg.WSL.AutoMemoryReclaim != "gradual" {
+		t.Errorf("wsl config = %+v, want root/gradual", cfg.WSL)
+	}
+}
+
+func TestWSLEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"wsl":{"defaultUser":"root","autoMemoryReclaim":"gradual"}}`), 0644); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	t.Setenv("CODERAG_CONFIG_FILE", configPath)
+	t.Setenv("CODERAG_WSL_DEFAULT_USER", "alice")
+	t.Setenv("CODERAG_WSL_AUTO_MEMORY_RECLAIM", "dropcache")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.WSL.DefaultUser != "alice" || cfg.WSL.AutoMemoryReclaim != "dropcache" {
+		t.Errorf("wsl env override = %+v, want alice/dropcache", cfg.WSL)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // StartSettings holds flags controlling how `coderag start` behaves.
@@ -15,15 +16,24 @@ type StartSettings struct {
 	MCP        bool `json:"mcp"`
 }
 
+// WSLSettings holds optional WSL2 settings that `coderag start` merges into
+// ~/.wslconfig on Windows. Empty values leave the corresponding key untouched.
+type WSLSettings struct {
+	DefaultUser       string `json:"defaultUser,omitempty"`
+	AutoMemoryReclaim string `json:"autoMemoryReclaim,omitempty"`
+}
+
 // Config is the top-level configuration shape.
 type Config struct {
 	Start StartSettings `json:"start"`
+	WSL   WSLSettings   `json:"wsl"`
 }
 
 // Load reads the config from CODERAG_CONFIG_FILE (if set) or ~/.coderag/config.json.
 // Missing files return the defaults with no error.
 // Environment variables CODERAG_START_BACKGROUND and CODERAG_START_MCP override
-// file values when set to a valid boolean string.
+// file values when set to a valid boolean string. CODERAG_WSL_DEFAULT_USER and
+// CODERAG_WSL_AUTO_MEMORY_RECLAIM override the wsl section when non-empty.
 func Load() (*Config, error) {
 	cfg := &Config{
 		Start: StartSettings{Background: true, MCP: true},
@@ -57,6 +67,12 @@ func Load() (*Config, error) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.Start.MCP = b
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("CODERAG_WSL_DEFAULT_USER")); v != "" {
+		cfg.WSL.DefaultUser = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CODERAG_WSL_AUTO_MEMORY_RECLAIM")); v != "" {
+		cfg.WSL.AutoMemoryReclaim = v
 	}
 
 	return cfg, nil

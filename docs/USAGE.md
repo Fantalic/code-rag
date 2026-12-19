@@ -38,10 +38,23 @@ per session in MCP and per process in `coderag ui`; there is no global focus.
 `coderag start` reads `~/.coderag/config.json` (override with `CODERAG_CONFIG_FILE`):
 
 ```json
-{"start":{"background":true,"mcp":true}}
+{
+  "start": {"background": true, "mcp": true},
+  "wsl": {"defaultUser": "root", "autoMemoryReclaim": "gradual"}
+}
 ```
 
-Both defaults are `true`. `CODERAG_START_BACKGROUND` and `CODERAG_START_MCP` override the file. Set `background` to `false` to keep the old foreground behavior; set `mcp` to `false` to skip launching the host MCP server.
+Both `start` defaults are `true`. `CODERAG_START_BACKGROUND` and `CODERAG_START_MCP` override the file. Set `background` to `false` to keep the old foreground behavior; set `mcp` to `false` to skip launching the host MCP server.
+
+The optional `wsl` section configures Windows WSL2 settings; empty/missing values
+leave `~/.wslconfig` untouched. `CODERAG_WSL_DEFAULT_USER` and
+`CODERAG_WSL_AUTO_MEMORY_RECLAIM` override it (also read from the repo `.env`;
+precedence: process env > `.env` > `config.json`). On Windows, `coderag start`
+merges configured values into `~/.wslconfig` — `[user] default=...` and
+`[wsl2] autoMemoryReclaim=...` — preserving unrelated keys and writing a
+`~/.wslconfig.bak` backup when the file changes. Run `wsl --shutdown` (then
+restart Podman and coderag) for WSL to apply the change. The Windows setup
+wizard prompts for these values and writes them to `.env` and `~/.wslconfig`.
 
 If `<dir>` is omitted, the current directory is used. All paths are resolved to
 absolute paths before use.

@@ -773,6 +773,8 @@ func startDetached(inputDir, workspace string) error {
 }
 
 func startCmd(c *cli.Context) error {
+	// Load repo .env first so CODERAG_WSL_* there override config.json.
+	loadRepoEnvFile()
 	cfg, err := settings.Load()
 	if err != nil {
 		return fmt.Errorf("load settings: %w", err)
@@ -786,6 +788,14 @@ func startCmd(c *cli.Context) error {
 	// Background mode: detach a child process and return immediately.
 	if cfg.Start.Background && !c.Bool("foreground") {
 		return startDetached(inputDir, c.String("workspace"))
+	}
+
+	// Optional WSL settings: only configured values are merged into
+	// ~/.wslconfig on Windows (empty values leave the file untouched).
+	if changed, err := applyWSLConfig(cfg.WSL); err != nil {
+		log.Printf("warning: could not update ~/.wslconfig: %v", err)
+	} else if changed && !quietMode {
+		log.Printf("Updated ~/.wslconfig from coderag config (run 'wsl --shutdown' to apply)")
 	}
 
 	// `start` only brings up shared services. Projects are selected per session.

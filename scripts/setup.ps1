@@ -75,6 +75,67 @@ function Set-EnvKey {
     Set-Content -Path $envFile -Value $lines -Encoding ASCII
 }
 
+# Read a value from an INI-style ~/.wslconfig (returns "" when absent).
+function Get-WslConfigValue {
+    param([string]$Section, [string]$Key)
+    $path = Join-Path $HOME ".wslconfig"
+    if (-not (Test-Path $path)) { return "" }
+    $current = ""
+    foreach ($line in Get-Content $path) {
+        $t = $line.Trim()
+        if ($t -match '^\[(.+)\]$') {
+            $current = $matches[1].Trim().ToLower()
+            continue
+        }
+        if ($current -ne $Section.ToLower()) { continue }
+        if ($t -match '^\s*([^#;=]+?)\s*=\s*(.*)$' -and $matches[1].Trim().ToLower() -eq $Key.ToLower()) {
+            return $matches[2].Trim()
+        }
+    }
+    return ""
+}
+
+# Merge one key into an INI-style ~/.wslconfig, preserving unrelated lines.
+function Set-WslConfigKey {
+    param([string]$Section, [string]$Key, [string]$Value)
+    if (-not $Value) { return }
+    $path = Join-Path $HOME ".wslconfig"
+    $lines = @()
+    if (Test-Path $path) { $lines = @(Get-Content $path) }
+    $secStart = -1
+    $secEnd = $lines.Count
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $t = $lines[$i].Trim()
+        if ($t -match '^\[(.+)\]$') {
+            if ($secStart -ge 0) { $secEnd = $i; break }
+            if ($matches[1].Trim().ToLower() -eq $Section.ToLower()) { $secStart = $i }
+        }
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($l in $lines) { $list.Add($l) }
+    if ($secStart -ge 0) {
+        $found = $false
+        for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+            if ($list[$i] -match "^\s*$([regex]::Escape($Key))\s*=") {
+                $list[$i] = "$Key=$Value"
+                $found = $true
+                break
+            }
+        }
+        if (-not $found) {
+            $insert = $secEnd
+            while ($insert -gt $secStart + 1 -and $list[$insert - 1].Trim() -eq "") { $insert-- }
+            $list.Insert($insert, "$Key=$Value")
+        }
+    } else {
+        if ($list.Count -gt 0 -and $list[$list.Count - 1].Trim() -ne "") { $list.Add("") }
+        $list.Add("[$Section]")
+        $list.Add("$Key=$Value")
+    }
+    if (Test-Path $path) { Copy-Item $path "$path.bak" -Force }
+    Set-Content -Path $path -Value $list -Encoding ASCII
+}
+
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
@@ -563,6 +624,16 @@ if ($EMBED_BACKEND -eq "llamacpp") {
     Write-Host ""
 }
 
+# Q5: optional WSL2 settings (~/.wslconfig); persisted in .env and applied by
+# coderag start. Empty answers leave the global WSL config untouched.
+$currentWslReclaim = Get-WslConfigValue "wsl2" "autoMemoryReclaim"
+$wslReclaim = Ask "WSL2 autoMemoryReclaim in ~/.wslconfig" $currentWslReclaim "gradual|dropcache|disabled|empty = skip"
+if ($wslReclaim -in @("disabled", "none", "skip")) { $wslReclaim = "" }
+$currentWslDefault = Get-WslConfigValue "user" "default"
+$wslDefaultUser = Ask "WSL default user in ~/.wslconfig ([user] default)" $currentWslDefault "empty = leave unset"
+if ($wslDefaultUser -in @("none", "skip")) { $wslDefaultUser = "" }
+if ($wslReclaim -or $wslDefaultUser) { Write-Host "" }
+
 Build-CodeRAG
 Write-Host ""
 Build-Docker -Engine $ENGINE
@@ -585,6 +656,14 @@ if ($EMBED_BACKEND -eq "llamacpp") {
     if ($llmAnswer -and $llmAnswer -ne "none") {
         Set-EnvKey "LLM_MODEL" $llmAnswer
     }
+}
+if ($wslReclaim) {
+    Set-EnvKey "CODERAG_WSL_AUTO_MEMORY_RECLAIM" $wslReclaim
+    Set-WslConfigKey "wsl2" "autoMemoryReclaim" $wslReclaim
+}
+if ($wslDefaultUser) {
+    Set-EnvKey "CODERAG_WSL_DEFAULT_USER" $wslDefaultUser
+    Set-WslConfigKey "user" "default" $wslDefaultUser
 }
 Write-OK "Settings written to $ROOT\.env"
 
