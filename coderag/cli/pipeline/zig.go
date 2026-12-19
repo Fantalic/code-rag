@@ -1,13 +1,16 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coderag/crud"
 	"github.com/coderag/diff"
@@ -145,6 +148,20 @@ func RefreshZigProject(projectDir string, client *crud.Config) error {
 	if len(results) == 0 {
 		return fmt.Errorf("Zig analyser produced no output for %s", projectDir)
 	}
+	// Watcher refreshes are scoped to one project; keep the workspace-level
+	// COVERAGE entities written by `coderag scan` instead of letting each
+	// refresh add a generic COVERAGE:. node. Strip COVERAGE rows here.
+	for i := range results {
+		lines := strings.Split(results[i].Content, "\n")
+		kept := lines[:0]
+		for _, line := range lines {
+			if strings.HasPrefix(line, "COVERAGE|") {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		results[i].Content = strings.Join(kept, "\n")
+	}
 	_, _, _, _, _, _, err = applyZigResultsCounted(projectDir, projectDir, client, results)
 	return err
 }
@@ -182,6 +199,17 @@ func applyZigResultsCounted(filePath, scopeDir string, client *crud.Config, resu
 	}
 
 	oldEntityMap := entitySliceToMap(currentEntities)
+	// Pull existing CHANGELOG entities out before scoping/diffing: the new
+	// analyser output never contains them (they are synthetic records we
+	// write ourselves), so diffing them would mark every changelog as
+	// deleted. We update them in place instead (see changelog block below).
+	oldChangelogs := make(map[string]map[string]any)
+	for name, props := range oldEntityMap {
+		if strings.EqualFold(getString(props, "entity_type"), "CHANGELOG") {
+			oldChangelogs[name] = props
+			delete(oldEntityMap, name)
+		}
+	}
 	// Drop entities outside scopeDir before diffing: they belong to other
 	// projects in the same workspace graph and must not be seen as deleted
 	// just because this analyser run did not emit them.
@@ -224,6 +252,46 @@ func applyZigResultsCounted(filePath, scopeDir string, client *crud.Config, resu
 			} else {
 				updatedEntities++
 			}
+		}
+	}
+
+	// Write one CHANGELOG entity per file that actually saw symbol changes.
+	// These are what the MCP what_changed tool reads; without them scans
+	// and watcher refreshes leave what_changed empty. All entries share the
+	// same timestamp so a single apply reports as one point in time.
+	changelogEntries := collectChangelogEntries(filePath, entityActions, oldEntityMap)
+	changedAt := time.Now().Unix()
+	newChangelogs := 0
+	for i := range changelogEntries {
+		entry := changelogEntries[i]
+		entry.ChangedAt = changedAt
+		descJSON, marshalErr := entry.description()
+		if marshalErr != nil {
+			log.Printf("ERROR marshaling changelog for %q: %v", entry.File, marshalErr)
+			continue
+		}
+		name := "CHANGELOG:" + filepath.ToSlash(entry.File)
+		if _, exists := oldChangelogs[name]; exists {
+			data := map[string]any{
+				"description": descJSON,
+				"entity_type": "CHANGELOG",
+				"source_id":   filepath.Base(entry.File),
+				"file_path":   entry.File,
+			}
+			if _, updErr := client.UpdateEntity(name, data); updErr != nil {
+				log.Printf("ERROR updating changelog %q: %v", name, updErr)
+			}
+		} else {
+			entityBatch = append(entityBatch, crud.BatchEntityItem{
+				EntityName: name,
+				EntityData: crud.EntityData{
+					Description: descJSON,
+					EntityType:  "CHANGELOG",
+					SourceID:    filepath.Base(entry.File),
+					FilePath:    entry.File,
+				},
+			})
+			newChangelogs++
 		}
 	}
 
@@ -310,6 +378,9 @@ func applyZigResultsCounted(filePath, scopeDir string, client *crud.Config, resu
 			return
 		}
 	}
+	// Keep the created-entity count to real symbols; changelog rows were
+	// piggybacked on the batch only to reuse the same import call.
+	createdEntities -= newChangelogs
 
 	log.Printf("Zig entities (local): created=%d, updated=%d, deleted=%d", createdEntities, updatedEntities, deletedEntities)
 	log.Printf("Zig relations (local): created=%d, updated=%d, deleted=%d", createdRels, updatedRels, deletedRels)
@@ -329,6 +400,109 @@ func applyZigResultsCounted(filePath, scopeDir string, client *crud.Config, resu
 		len(relations), createdRels, deletedRels, updatedRels)
 
 	return
+}
+
+// changelogMetadataTypes lists entity types that are not real symbols and
+// must not show up in what_changed (e.g. EXPORTS carries the sidecar mtime
+// and churns on every run). Compared case-insensitively.
+var changelogMetadataTypes = map[string]bool{
+	"EXPORTS":   true,
+	"COVERAGE":  true,
+	"IMPORT":    true,
+	"CHANGELOG": true,
+	"NOTE":      true,
+	"USING":     true,
+}
+
+// changelogEntry is the per-file payload stored in a CHANGELOG entity's
+// description JSON. Empty lists are initialised (not nil) so they always
+// marshal as [] rather than null.
+type changelogEntry struct {
+	File      string   `json:"file"`
+	ChangedAt int64    `json:"changed_at"`
+	Added     []string `json:"added"`
+	Removed   []string `json:"removed"`
+	Updated   []string `json:"updated"`
+}
+
+// description renders the entry as the JSON string stored in the CHANGELOG
+// entity description.
+func (e changelogEntry) description() (string, error) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// collectChangelogEntries groups real symbol diff actions by file path.
+// Metadata entity types (EXPORTS, COVERAGE, ...) are ignored, files with
+// no symbol changes are omitted, and each name list is sorted so the JSON
+// is stable across runs. ChangedAt is left zero for the caller to stamp.
+func collectChangelogEntries(filePath string, actions []*diff.EntityAction, oldEntities map[string]map[string]any) []changelogEntry {
+	byFile := make(map[string]*changelogEntry)
+	entryFor := func(file string) *changelogEntry {
+		e, ok := byFile[file]
+		if !ok {
+			e = &changelogEntry{
+				File:    file,
+				Added:   []string{},
+				Removed: []string{},
+				Updated: []string{},
+			}
+			byFile[file] = e
+		}
+		return e
+	}
+
+	for _, action := range actions {
+		switch action.Kind {
+		case diff.ActionCreate, diff.ActionUpdate:
+			entityType := strings.ToUpper(getString(action.Data, "entity_type"))
+			if changelogMetadataTypes[entityType] {
+				continue
+			}
+			file := getString(action.Data, "file_path")
+			if file == "" {
+				file = filePath
+			}
+			entry := entryFor(file)
+			if action.Kind == diff.ActionCreate {
+				entry.Added = append(entry.Added, action.EntityName)
+			} else {
+				entry.Updated = append(entry.Updated, action.EntityName)
+			}
+		case diff.ActionDelete:
+			oldProps := oldEntities[action.EntityName]
+			entityType := strings.ToUpper(getString(oldProps, "entity_type"))
+			if changelogMetadataTypes[entityType] {
+				continue
+			}
+			file := getString(oldProps, "file_path")
+			if file == "" {
+				file = filePath
+			}
+			entry := entryFor(file)
+			entry.Removed = append(entry.Removed, action.EntityName)
+		}
+	}
+
+	// Stable output order: files sorted by path, names sorted inside each list.
+	files := make([]string, 0, len(byFile))
+	for file := range byFile {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+
+	entries := make([]changelogEntry, 0, len(files))
+	for _, file := range files {
+		e := byFile[file]
+		sort.Strings(e.Added)
+		sort.Strings(e.Removed)
+		sort.Strings(e.Updated)
+		entries = append(entries, *e)
+	}
+	return entries
 }
 
 // pathWithinScope reports whether path lies inside the project/workspace
@@ -386,7 +560,7 @@ func RunZigAnalyser(projectDir string, outputDir string) ([]AnalyserResult, erro
 
 	cmd := exec.Command(analyserExe, "scan", "--dir", projectDir, "--output", outputDir)
 	proc.HideWindow(cmd)
-	cmd.Stdout = os.Stdout
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 
 	log.Printf("Running Zig analyser on %s -> %s", projectDir, outputDir)

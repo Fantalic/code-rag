@@ -663,7 +663,7 @@ class TestNeighborLimits:
 
 
 class TestGetNodesFileMatch:
-    """file_match='exact' avoids substring false positives (Snake~Snake1)."""
+    """file_match='auto' avoids substring false positives (main~bake_main)."""
 
     @staticmethod
     def _graph():
@@ -692,13 +692,14 @@ class TestGetNodesFileMatch:
         )
 
     @pytest.mark.asyncio
-    async def test_contains_default_matches_related(self):
+    async def test_contains_matches_substring(self):
         from coderag_mcp.client import LightRAGClient
 
         client = LightRAGClient()
         client.get_knowledge_graph = AsyncMock(return_value=self._graph())
-        resp = await client.get_nodes(file_path="Snake")
+        resp = await client.get_nodes(file_path="Snake", file_match="contains")
         assert {e.name for e in resp.entities} == {"Snake", "Snake1"}
+        assert resp.filters["file_match"] == "contains"
 
     @pytest.mark.asyncio
     async def test_exact_matches_only_requested_file(self):
@@ -717,6 +718,76 @@ class TestGetNodesFileMatch:
         client.get_knowledge_graph = AsyncMock(return_value=self._graph())
         with pytest.raises(LightRAGValidationError):
             await client.get_nodes(file_path="x", file_match="regex")
+
+
+class TestGetNodesAutoPathMatch:
+    """file_match='auto' default matches full paths or path-boundary suffixes."""
+
+    @staticmethod
+    def _path_graph():
+        return GraphResponse(
+            nodes=[
+                {
+                    "id": "main",
+                    "name": "main",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "main",
+                        "file_path": "/repo/src/main.zig",
+                    },
+                },
+                {
+                    "id": "bake",
+                    "name": "bake",
+                    "properties": {
+                        "entity_type": "FUNCTION",
+                        "entity_name": "bake",
+                        "file_path": "/repo/src/bake_main.zig",
+                    },
+                },
+            ],
+            edges=[],
+        )
+
+    def _client(self):
+        from coderag_mcp.client import LightRAGClient
+
+        client = LightRAGClient()
+        client.get_knowledge_graph = AsyncMock(return_value=self._path_graph())
+        return client
+
+    @pytest.mark.asyncio
+    async def test_default_auto_basename_avoids_substring_false_positive(self):
+        resp = await self._client().get_nodes(file_path="main.zig")
+        assert [e.name for e in resp.entities] == ["main"]
+        assert resp.filters["file_match"] == "auto"
+
+    @pytest.mark.asyncio
+    async def test_auto_matches_path_suffix_and_normalizes_backslashes(self):
+        client = self._client()
+        resp = await client.get_nodes(file_path="src/main.zig")
+        assert [e.name for e in resp.entities] == ["main"]
+        resp = await client.get_nodes(file_path="src\\main.zig")
+        assert [e.name for e in resp.entities] == ["main"]
+
+    @pytest.mark.asyncio
+    async def test_auto_matches_absolute_path(self):
+        resp = await self._client().get_nodes(file_path="/repo/src/main.zig")
+        assert [e.name for e in resp.entities] == ["main"]
+
+    @pytest.mark.asyncio
+    async def test_contains_still_matches_substring(self):
+        resp = await self._client().get_nodes(
+            file_path="main.zig", file_match="contains"
+        )
+        assert {e.name for e in resp.entities} == {"main", "bake"}
+
+    @pytest.mark.asyncio
+    async def test_exact_full_path_matches_one(self):
+        resp = await self._client().get_nodes(
+            file_path="/repo/src/main.zig", file_match="exact"
+        )
+        assert [e.name for e in resp.entities] == ["main"]
 
 
 class TestSpanLifting:

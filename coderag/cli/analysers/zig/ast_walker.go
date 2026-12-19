@@ -143,12 +143,15 @@ func (p *Parser) handleFunction(n *sitter.Node, parentType string) string {
 	// Walk body for call sites — only when the function is well-formed.
 	if body != nil {
 		prevFn := p.currentFn
+		prevType := p.currentType
 		prevScope := p.scope
 		p.currentFn = qualified
+		p.currentType = parentType
 		p.scope = p.scope.Push()
 		p.recordParameters(findChildByKind(n, "parameters"))
 		p.walkBlock(body)
 		p.scope = prevScope
+		p.currentType = prevType
 		p.currentFn = prevFn
 	}
 
@@ -157,7 +160,9 @@ func (p *Parser) handleFunction(n *sitter.Node, parentType string) string {
 
 // recordParameters registers every fn parameter name in the current
 // scope so a later call expression reusing the parameter name is
-// correctly suppressed from cross-file resolution.
+// correctly suppressed from cross-file resolution. When the parameter
+// has a known project type (e.g. `world: *World`), that type is stored
+// so `world.method(...)` can resolve to `World.method`.
 func (p *Parser) recordParameters(params *sitter.Node) {
 	if params == nil {
 		return
@@ -169,7 +174,7 @@ func (p *Parser) recordParameters(params *sitter.Node) {
 		}
 		nameNode := findChildByKind(child, "identifier")
 		if nameNode != nil {
-			p.scope.Declare(p.text(nameNode), "")
+			p.scope.Declare(p.text(nameNode), p.parameterTypeName(child))
 		}
 	}
 }
@@ -641,8 +646,10 @@ func (p *Parser) walkBlock(block *sitter.Node) {
 			p.handleLocalVar(child)
 		case "expression_statement":
 			p.walkExpression(child)
+		case "block":
+			p.walkBlock(child)
 		case "if_statement", "for_statement", "while_statement",
-			"labeled_statement", "switch_expression", "block",
+			"labeled_statement", "switch_expression",
 			"block_expression", "comptime_statement", "defer_statement",
 			"errdefer_statement", "nosuspend_statement", "suspend_statement":
 			p.walkNestedStatement(child)
@@ -650,48 +657,47 @@ func (p *Parser) walkBlock(block *sitter.Node) {
 	}
 }
 
-// handleLocalVar registers a local-scope name and then descends into
-// the initializer expression for call-site detection.
+// handleLocalVar registers a local-scope name (with its inferred type
+// when one is known) and then descends into the initializer expression
+// for call-site detection.
 func (p *Parser) handleLocalVar(n *sitter.Node) {
 	name := p.firstIdentifierText(n)
 	if name == "" {
 		return
 	}
-	p.scope.Declare(name, "")
+	// Zig's grammar also parses plain assignments (`x = expr;`) as
+	// variable_declaration nodes. Only `const`/`var` introduce a
+	// binding; redeclaring on assignment would wipe an inferred type.
+	// Both forms still need their RHS walked for nested call sites.
+	if isLocalVarDeclaration(n) {
+		// Infer before declaring so `var x = x` style self-references
+		// don't pick up the new binding's empty type.
+		typeName := p.inferLocalType(n)
+		p.scope.Declare(name, typeName)
+	}
 	// Walk the RHS for call sites and imports — same logic as
 	// top-level variable declarations.
 	p.walkVariableRHS(n)
 }
 
-// walkNestedStatement recurses into a nested control-flow block,
-// pushing a new scope for the body.
+// walkNestedStatement recurses into a nested control-flow statement,
+// pushing a new scope for any `{ ... }` body. Blocks are walked with
+// local scoping; every other statement/expression is handed to
+// walkExpression, whose generic descent walks conditions, continue
+// clauses, loop iterables and nested else/switch arms so calls inside
+// control-flow headers are not lost.
 func (p *Parser) walkNestedStatement(n *sitter.Node) {
 	if n == nil {
 		return
 	}
 	switch n.Kind() {
-	case "block", "block_expression":
+	case "block":
 		p.walkBlock(n)
-	case "if_statement":
-		p.walkExpression(p.field(n, "condition"))
+	case "block_expression":
 		if body := findChildByKind(n, "block"); body != nil {
 			p.walkBlock(body)
-		} else if body := p.field(n, "body"); body != nil {
-			p.walkExpression(body)
-		}
-		if alt := findChildByKind(n, "else_clause"); alt != nil {
-			p.walkNestedStatement(alt)
-		}
-	case "for_statement", "while_statement":
-		for i := uint(0); i < n.NamedChildCount(); i++ {
-			c := n.NamedChild(i)
-			if c != nil && (c.Kind() == "block" || c.Kind() == "block_expression") {
-				p.walkBlock(c)
-			}
-		}
-	case "labeled_statement", "switch_expression":
-		if body := findChildByKind(n, "block"); body != nil {
-			p.walkBlock(body)
+		} else {
+			p.walkExpression(n)
 		}
 	default:
 		p.walkExpression(n)
@@ -707,6 +713,22 @@ func (p *Parser) walkExpression(n *sitter.Node) {
 		return
 	}
 	switch n.Kind() {
+	case "block":
+		p.walkBlock(n)
+	case "block_expression":
+		// Block expressions wrap the actual `block` node; walk it with
+		// local scoping. Fall back to generic descent if a grammar
+		// revision emits a block_expression without a block child.
+		if body := findChildByKind(n, "block"); body != nil {
+			p.walkBlock(body)
+		} else {
+			for i := uint(0); i < n.NamedChildCount(); i++ {
+				c := n.NamedChild(i)
+				if c != nil {
+					p.walkExpression(c)
+				}
+			}
+		}
 	case "call_expression":
 		p.handleCallExpression(n)
 		// Walk the callee AND every argument. Zig's grammar has no
@@ -844,26 +866,50 @@ func (p *Parser) handleCallExpression(n *sitter.Node) {
 		// field_expression object whose type we cannot know — skip.
 		if member != "" && obj != nil && obj.Kind() == "identifier" {
 			qualifier := p.text(obj)
-			// A local variable/parameter receiver is method dispatch on
-			// an instance we cannot type — skip (world.step(), ...).
-			if qualifier != "" && !p.isLocalName(qualifier) && p.index != nil {
-				switch {
-				// Case A: the qualifier names a declared type → a
-				// concrete method call, e.g. OrderService.highestId(...).
-				case p.index.Types[qualifier] != nil:
-					if cands, ok := p.index.Functions[qualifier+"."+member]; ok && len(cands) > 0 {
-						resolvedName = qualifier + "." + member
+			if qualifier != "" && p.index != nil {
+				// Case 0: `self.method(...)` inside a type's method body.
+				// p.currentType is the enclosing struct/union type.
+				if resolvedName == "" && qualifier == "self" && p.currentType != "" {
+					if cands, ok := p.index.Functions[p.currentType+"."+member]; ok && len(cands) > 0 {
+						resolvedName = p.currentType + "." + member
 						resolvedFile = cands[0].FilePath
-						owner = qualifier
+						owner = p.currentType
 					}
-				// Case B: the qualifier is a module alias
-				// (const m = @import(...)) and `member` is a unique
-				// file-scope free function, e.g.
-				// solver.applyLinearDamping(...).
-				default:
-					if cands, ok := p.index.Functions[member]; ok && len(cands) == 1 && cands[0].Owner == "" {
-						resolvedName = member
-						resolvedFile = cands[0].FilePath
+				}
+				// Case 0b: receiver is a typed local variable or typed
+				// parameter, e.g. `renderer.setAlbedoTexture(...)` where
+				// renderer was inferred as VoxelRenderer.
+				if resolvedName == "" {
+					if localType, ok := p.scope.LookupLocal(qualifier); ok && localType != "" {
+						if cands, ok := p.index.Functions[localType+"."+member]; ok && len(cands) > 0 {
+							resolvedName = localType + "." + member
+							resolvedFile = cands[0].FilePath
+							owner = localType
+						}
+					}
+				}
+				// Cases A/B apply only to unshadowed qualifiers. A local
+				// variable/parameter whose type is unknown stays skipped
+				// (world.step(), ...).
+				if resolvedName == "" && !p.isLocalName(qualifier) {
+					switch {
+					// Case A: the qualifier names a declared type → a
+					// concrete method call, e.g. OrderService.highestId(...).
+					case p.index.Types[qualifier] != nil:
+						if cands, ok := p.index.Functions[qualifier+"."+member]; ok && len(cands) > 0 {
+							resolvedName = qualifier + "." + member
+							resolvedFile = cands[0].FilePath
+							owner = qualifier
+						}
+					// Case B: the qualifier is a module alias
+					// (const m = @import(...)) and `member` is a unique
+					// file-scope free function, e.g.
+					// solver.applyLinearDamping(...).
+					default:
+						if cands, ok := p.index.Functions[member]; ok && len(cands) == 1 && cands[0].Owner == "" {
+							resolvedName = member
+							resolvedFile = cands[0].FilePath
+						}
 					}
 				}
 			}
@@ -929,145 +975,3 @@ func (p *Parser) handleBuiltinCall(n *sitter.Node) {
 	}
 }
 
-// --- low-level tree-sitter helpers ---------------------------------
-
-// text returns the source bytes for a node, or "" if the node is nil.
-func (p *Parser) text(n *sitter.Node) string {
-	if n == nil {
-		return ""
-	}
-	return n.Utf8Text(p.contentBytes)
-}
-
-// field returns the named child of n with the given field name, or nil.
-func (p *Parser) field(n *sitter.Node, name string) *sitter.Node {
-	if n == nil {
-		return nil
-	}
-	return n.ChildByFieldName(name)
-}
-
-// findChildByKind returns the first named child of n whose kind
-// matches, or nil.
-func findChildByKind(n *sitter.Node, kind string) *sitter.Node {
-	if n == nil {
-		return nil
-	}
-	for i := uint(0); i < n.NamedChildCount(); i++ {
-		c := n.NamedChild(i)
-		if c != nil && c.Kind() == kind {
-			return c
-		}
-	}
-	return nil
-}
-
-// firstIdentifierText returns the text of the first identifier named
-// child of n, or "" when none exists. Used for variable/function
-// declarations whose identifier is a direct sibling of the modifier
-// keywords.
-func (p *Parser) firstIdentifierText(n *sitter.Node) string {
-	child := findChildByKind(n, "identifier")
-	if child == nil {
-		return ""
-	}
-	return p.text(child)
-}
-
-// findInlineType returns the inline type declaration child of a
-// variable_declaration node, if any. nil otherwise.
-func findInlineType(n *sitter.Node) *sitter.Node {
-	if n == nil {
-		return nil
-	}
-	for i := uint(0); i < n.NamedChildCount(); i++ {
-		c := n.NamedChild(i)
-		if c == nil {
-			continue
-		}
-		switch c.Kind() {
-		case "struct_declaration",
-			"enum_declaration",
-			"union_declaration",
-			"opaque_declaration",
-			"error_set_declaration":
-			return c
-		}
-	}
-	return nil
-}
-
-// startLine converts tree-sitter's zero-based rows to 1-based lines.
-func startLine(n *sitter.Node) int {
-	if n == nil {
-		return 0
-	}
-	return int(n.StartPosition().Row) + 1
-}
-
-// endLine converts tree-sitter's zero-based rows to 1-based lines for
-// the end position of the node.
-func endLine(n *sitter.Node) int {
-	if n == nil {
-		return 0
-	}
-	return int(n.EndPosition().Row) + 1
-}
-
-// visibilityFromAllChildren scans EVERY child of n (named + anonymous
-// tokens) for the `pub` keyword. Zig's grammar emits visibility
-// modifiers as anonymous tokens so we can't rely on a named child.
-// Implemented as a method so it has access to the source bytes for
-// anonymous-token text lookup.
-func (p *Parser) visibilityFromAllChildren(n *sitter.Node) string {
-	if n == nil {
-		return ""
-	}
-	for i := uint(0); i < n.ChildCount(); i++ {
-		c := n.Child(i)
-		if c == nil {
-			continue
-		}
-		if visibilityKeywords[c.Kind()] {
-			return c.Kind()
-		}
-		// Defensive: anonymous token text might be "pub" if the
-		// grammar version emits it as a literal token.
-		if !c.IsNamed() {
-			if c.Utf8Text(p.contentBytes) == "pub" {
-				return "pub"
-			}
-		}
-	}
-	return ""
-}
-
-// visibilityFromAncestors recovers the `pub` modifier when the AST
-// wrapper (e.g. a parent variable_declaration) is what carries it.
-// Inline type declarations wrapped by `pub const X = struct {...};`
-// lose visibility when walked standalone, so we look up one level via
-// the parent. Returns "" when no parent carries `pub`.
-func visibilityFromAncestors() string {
-	// Walk-up is non-trivial with tree-sitter's API; the wrapping
-	// variable_declaration is visited first and emits the export, so
-	// the inline type entity doesn't need to repeat the visibility.
-	return ""
-}
-
-// qualifiedName builds a "Parent.Name" or "Name" string depending on
-// whether parentType is set. Matches the C# analyser's dot-naming.
-func qualifiedName(parent, name string) string {
-	if parent == "" {
-		return name
-	}
-	return parent + "." + name
-}
-
-// descriptionWithVis formats a declaration description with optional
-// visibility suffix.
-func descriptionWithVis(base, vis string) string {
-	if vis == "" {
-		return base
-	}
-	return base + " [" + vis + "]"
-}

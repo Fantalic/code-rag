@@ -138,6 +138,7 @@ func (w *Watcher) Start() error {
 		}
 
 		go w.readEvents()
+		go w.periodicResync()
 	}
 
 	log.Printf("Watcher: starting %d workers", w.config.MaxWorkers)
@@ -524,8 +525,13 @@ func (w *Watcher) analyseSolution(sln string) ([]pipeline.AnalyserResult, error)
 // skipWatchDir reports directories that never contain source the graph should
 // index (VCS metadata, Zig caches/installed packages, JS deps, tool scratch).
 func skipWatchDir(name string) bool {
+	// Hidden directories (.git, .ai, .godot, .venv, .zig-cache, .coderag, ...)
+	// are tooling/VCS/cache state, never project sources for the graph.
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
 	switch name {
-	case ".git", ".zig-cache", "zig-pkg", "zig-out", "node_modules", ".coderag":
+	case "zig-pkg", "zig-out", "node_modules", "archive", "archives", "obj", "bin", "venv", "__pycache__":
 		return true
 	}
 	return false
@@ -691,6 +697,77 @@ func (w *Watcher) readEvents() {
 	}
 }
 
+// periodicResync is a belt-and-braces fallback for fsnotify: every 15 s it
+// re-hashes the supported files so a missed event can never leave the graph
+// stale. New/changed Zig files schedule a per-project refresh, other changed
+// files enqueue created/modified events, vanished files run the deletion
+// cascade. Skipped while paused (branch switch in progress).
+func (w *Watcher) periodicResync() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopEvent:
+			return
+		case <-ticker.C:
+			w.resyncFilesystem()
+		}
+	}
+}
+
+func (w *Watcher) resyncFilesystem() {
+	if w.config.IsPaused != nil && w.config.IsPaused() {
+		return
+	}
+	files, err := w.collectSupportedFiles()
+	if err != nil {
+		return
+	}
+	current := make(map[string]bool, len(files))
+	for _, f := range files {
+		current[f] = true
+		hash, err := fileHash(f)
+		if err != nil {
+			continue
+		}
+		w.hashLock.RLock()
+		prev := w.fileHashes[f]
+		w.hashLock.RUnlock()
+		if prev == hash {
+			continue
+		}
+		w.hashLock.Lock()
+		w.fileHashes[f] = hash
+		w.hashLock.Unlock()
+		if strings.EqualFold(filepath.Ext(f), ".zig") {
+			w.scheduleZigProjectRefresh(findZigProjectRootForFile(f))
+			continue
+		}
+		changeType := "modified"
+		if prev == "" {
+			changeType = "created"
+		}
+		select {
+		case w.workQueue <- Event{Path: f, ChangeType: changeType}:
+		case <-w.stopEvent:
+			return
+		}
+	}
+	// Detect deletions (hash entries that disappeared from disk).
+	w.hashLock.Lock()
+	var gone []string
+	for p := range w.fileHashes {
+		if !current[p] {
+			gone = append(gone, p)
+			delete(w.fileHashes, p)
+		}
+	}
+	w.hashLock.Unlock()
+	for _, p := range gone {
+		w.queueDeletionWithCascade(p)
+	}
+}
+
 // findZigProjectRootForFile walks up from a .zig file to the nearest dir
 // containing build.zig (falls back to the file's dir).
 func findZigProjectRootForFile(filePath string) string {
@@ -804,7 +881,9 @@ func (w *Watcher) processEvent(ev Event) {
 		log.Printf("Processing %s: %s", ev.ChangeType, ev.Path)
 	}
 	status.Default.Detail("debounce", ev.Path, "processing %s change", ev.ChangeType)
+	status.Default.Stage("scan", "updating %s (%s)", ev.Path, ev.ChangeType)
 	if ev.ChangeType == "zig-refresh" {
+		status.Default.Stage("scan", "refreshing Zig project %s", ev.Path)
 		if err := pipeline.RefreshZigProject(ev.Path, w.config.LightRAGConfig); err != nil {
 			log.Printf("Pipeline failed for %s: %v", ev.Path, err)
 			status.Default.Error("scan", "pipeline failed for %s: %v", ev.Path, err)
@@ -813,6 +892,7 @@ func (w *Watcher) processEvent(ev Event) {
 		if w.config.OnSynced != nil {
 			w.config.OnSynced()
 		}
+		status.Default.Done("Zig project refreshed")
 		return
 	}
 	if ev.ChangeType == "deleted" {
@@ -828,6 +908,7 @@ func (w *Watcher) processEvent(ev Event) {
 		if w.config.OnSynced != nil {
 			w.config.OnSynced()
 		}
+		status.Default.Done("index updated after deletion")
 		return
 	}
 	if ev.ChangeType == "modified" {
@@ -839,6 +920,7 @@ func (w *Watcher) processEvent(ev Event) {
 		if w.config.OnSynced != nil {
 			w.config.OnSynced()
 		}
+		status.Default.Done("index updated: %s", ev.Path)
 		return
 	}
 	if err := pipeline.RunEvent(ev.Path, w.config.LightRAGConfig, ev.Results); err != nil {
@@ -849,6 +931,7 @@ func (w *Watcher) processEvent(ev Event) {
 	if w.config.OnSynced != nil {
 		w.config.OnSynced()
 	}
+	status.Default.Done("index updated: %s", ev.Path)
 }
 
 func (w *Watcher) Stop() {

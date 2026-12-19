@@ -111,6 +111,15 @@ repo at `~/.coderag/graphs/<project-id>/`:
   version. Switching to a branch without a graph version forks the branch from the
   current graph HEAD and lets the working-tree diff populate it.
 
+### Changelog and lookups
+
+Every Zig scan/refresh with real symbol changes writes one `CHANGELOG:<file>` entity
+(`{file, changed_at, added, removed, updated}`) so `what_changed(hours=...)` reports
+recent added/removed/updated symbols. Entity lookup (`exists_in_codebase`,
+`node_details`, `get_source`) also accepts unique module-qualified names such as
+`puppet.walkPose` (matching `walkPose` in `puppet.zig`); `get_nodes(file_path=...)`
+defaults to boundary-aware `file_match="auto"` (`contains`/`exact` still available).
+
 Deletions **cascade**: removing a file queries the graph for entities in that file,
 finds every file whose entities referenced them, re-analyses those files, and then
 removes the deleted entities + relations from both the graph and the vector store.

@@ -5,6 +5,7 @@ LightRAG API client for MCP server integration.
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Optional
@@ -111,12 +112,50 @@ def _node_display_name(node: dict[str, Any]) -> str:
     )
 
 
+def _module_qualified_match(node: dict[str, Any], wanted: str) -> bool:
+    """True if `wanted` names `node` using its file module as a prefix.
+
+    Analysers for some languages (e.g. Zig) emit free functions unqualified,
+    so the node id is just `walkPose` even though the file is `puppet.zig`.
+    We accept `puppet.walkPose` when the module component equals the file
+    stem and the remainder matches the node name (exactly or as a suffix,
+    which also covers `camp_view.Bunny.playback` and
+    `game.camp_view.Bunny.playback`).
+    """
+    parts = [p for p in (wanted or "").split(".") if p]
+    if len(parts) < 2:
+        return False
+    props = node.get("properties") or {}
+    fp = node.get("file_path") or props.get("file_path", "")
+    if not fp:
+        return False
+    stem = os.path.splitext(os.path.basename(str(fp).replace("\\", "/")))[0].lower()
+    node_id = (node.get("id") or node.get("name") or "").lower()
+    display = _node_display_name(node).lower()
+    names = {
+        str(v).lower()
+        for v in (node_id, display, props.get("entity_name"), props.get("entity_id"))
+        if v
+    }
+    for i in range(1, len(parts)):
+        mod = parts[i - 1].lower()
+        rest = ".".join(parts[i:]).lower()
+        if stem != mod:
+            continue
+        if any(n == rest or n.endswith("." + rest) for n in names):
+            return True
+    return False
+
+
 def _find_entity_node(graph: GraphResponse, entity_name: str) -> Optional[dict]:
     """Single source of truth for entity lookup across tools.
 
     Resolution order:
       1. exact match on node id or entity_name,
-      2. unique qualified-suffix match (e.g. 'Snake.Tile' -> 'Ns.Snake.Tile').
+      2. unique qualified-suffix match (e.g. 'Snake.Tile' -> 'Ns.Snake.Tile'),
+      3. unique module-qualified match (e.g. 'puppet.walkPose' -> node
+         'walkPose' defined in 'puppet.zig'; 'camp_view.Bunny.playback' ->
+         'Bunny.playback' in 'camp_view.zig').
     Returns the raw node dict or None. All user-facing lookups should go
     through this so `exists`, `get_nodes`, and `node_details` agree.
     """
@@ -136,6 +175,13 @@ def _find_entity_node(graph: GraphResponse, entity_name: str) -> Optional[dict]:
     distinct = {(_find_entity_node_key(n)) for n in suffix_matches}
     if len(distinct) == 1:
         return suffix_matches[0]
+    # Fallback: module-qualified names (module component == file stem).
+    qualified_matches = [
+        n for n in graph.nodes if _module_qualified_match(n, wanted)
+    ]
+    distinct_qualified = {(_find_entity_node_key(n)) for n in qualified_matches}
+    if len(distinct_qualified) == 1:
+        return qualified_matches[0]
     return None
 
 
@@ -702,16 +748,18 @@ class LightRAGClient:
 
     def find_entity(self, graph: GraphResponse, entity_name: str) -> Optional[dict]:
         """Public resolver: exact entity_name/id match, then unique qualified
-        suffix. Shared by exists/get_nodes/node_details/get_source so all
-        tools answer identically."""
+        suffix, then unique module-qualified name (e.g. 'puppet.walkPose').
+        Shared by exists/get_nodes/node_details/get_source so all tools answer
+        identically."""
         return _find_entity_node(graph, entity_name)
 
     async def check_entity_exists(self, entity_name: str) -> EntityExistsResponse:
         """Check if an entity exists in the knowledge graph.
 
         Falls back to the shared graph resolver (exact + unique qualified
-        suffix) when the server-side exact check misses, so `exists` never
-        contradicts `node_details`/`get_nodes` for the same name.
+        suffix + module-qualified name like 'puppet.walkPose') when the
+        server-side exact check misses, so `exists` never contradicts
+        `node_details`/`get_nodes` for the same name.
         """
         params = {"name": entity_name}
         response_data = await self._make_request(
@@ -946,6 +994,19 @@ class LightRAGClient:
             "POST", "/query/data", request_data.model_dump()
         )
         return QueryDataResponse(**response_data)
+
+    async def get_scan_status(self) -> dict[str, Any]:
+        """Fetch the host scan/refresh status snapshot (`/coderag/status`).
+
+        Best-effort: returns an empty dict when the status endpoint is
+        unavailable so callers can fall back to graph-only freshness checks.
+        """
+        try:
+            data = await self._make_request("GET", "/coderag/status")
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            self.logger.debug(f"Scan status unavailable: {e}")
+            return {}
 
     async def get_entity_neighbors(
         self, entity_name: str, limit: int = 50
@@ -1192,17 +1253,21 @@ class LightRAGClient:
         name: str = "",
         file_path: str = "",
         connected_to: str = "",
-        file_match: str = "contains",
+        file_match: str = "auto",
         limit: int = 100,
         offset: int = 0,
     ) -> GetNodesResponse:
-        """Filter entities by any combination of: entity_type, name (substring),
-        file_path, connected_to (graph connection). Empty/omitted filters are
-        no-ops. All filters AND-combine. Paginated via offset/limit.
+        """Filter entities by any combination of: entity_type, name (substring
+        or module-qualified name like 'puppet.walkPose'), file_path,
+        connected_to (graph connection). Empty/omitted filters are no-ops.
+        All filters AND-combine. Paginated via offset/limit.
 
-        `file_match` controls how `file_path` compares: "contains" (default,
-        substring) or "exact" (normalized path equality — use this to avoid
-        Snake matching Snake1/Snake2-style false positives).
+        `file_match` controls how `file_path` compares (case- and
+        separator-insensitive): "auto" (default — exact path or path-boundary
+        suffix, so "main.zig" matches "src/main.zig" but never
+        "src/bake_main.zig"), "contains" (substring) or "exact" (normalized
+        full-path equality — avoids Snake matching Snake1/Snake2-style false
+        positives).
         """
         try:
             graph = await self.get_knowledge_graph(label="*")
@@ -1218,7 +1283,7 @@ class LightRAGClient:
                         "entity_type": entity_type,
                         "name": name,
                         "file_path": file_path,
-                        "file_match": file_match if file_path else "",
+                        "file_match": (file_match or "auto") if file_path else "",
                         "connected_to": connected_to,
                     }.items()
                     if v
@@ -1228,10 +1293,10 @@ class LightRAGClient:
         etype_lower = entity_type.strip().lower()
         name_lower = name.strip().lower()
         fpath_lower = file_path.strip().lower().replace("\\", "/")
-        match_mode = (file_match or "contains").strip().lower()
-        if match_mode not in ("contains", "exact"):
+        match_mode = (file_match or "auto").strip().lower()
+        if match_mode not in ("auto", "contains", "exact"):
             raise LightRAGValidationError(
-                f"Invalid file_match '{file_match}'. Must be 'contains' or 'exact'"
+                f"Invalid file_match '{file_match}'. Must be 'auto', 'contains' or 'exact'"
             )
         conn = connected_to.strip()
 
@@ -1256,14 +1321,31 @@ class LightRAGClient:
 
             if etype_lower and node_type.lower() != etype_lower:
                 continue
-            if name_lower and name_lower not in entity_name.lower():
+            if (
+                name_lower
+                and name_lower not in entity_name.lower()
+                and not _module_qualified_match(n, name)
+            ):
                 continue
             if fpath_lower:
                 if match_mode == "exact":
                     if node_fp_clean != fpath_lower:
                         continue
-                elif fpath_lower not in node_fp_clean:
-                    continue
+                elif match_mode == "contains":
+                    if fpath_lower not in node_fp_clean:
+                        continue
+                else:  # auto: exact path or path-boundary suffix
+                    node_norm = node_fp_clean
+                    while node_norm.startswith("./"):
+                        node_norm = node_norm[2:]
+                    query_norm = fpath_lower
+                    while query_norm.startswith("./"):
+                        query_norm = query_norm[2:]
+                    if not (
+                        node_norm == query_norm
+                        or node_norm.endswith("/" + query_norm)
+                    ):
+                        continue
             if connected_names is not None:
                 candidates = {node_id, entity_name, props.get("name", "")}
                 if not (candidates & connected_names):

@@ -78,6 +78,12 @@ func runSSEBridge(ctx context.Context, workspace string) error {
 				return
 			}
 			postReq.Header.Set("Content-Type", "application/json")
+			// The Python MCP server reads the workspace from each tool-call
+			// request; without this header every session shares LightRAG's
+			// currently active global workspace.
+			if workspace != "" {
+				postReq.Header.Set("X-Coderag-Workspace", workspace)
+			}
 
 			postResp, err := http.DefaultClient.Do(postReq)
 			if err != nil {

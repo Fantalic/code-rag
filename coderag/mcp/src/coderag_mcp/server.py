@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Optional
 
@@ -21,6 +22,7 @@ from dotenv import load_dotenv
 from mcp.server.fastmcp import Context, FastMCP
 
 from .client import LightRAGAPIError, LightRAGClient, LightRAGError
+from .filegraph import edge_endpoints
 from .models import AddNoteResponse
 from .pagination import MAX_PER_PAGE, normalize_page_args, paginate
 
@@ -94,7 +96,7 @@ def _read_registry() -> dict:
 
 
 def _register_workspace(workspace: str, path: str) -> str:
-    """Add a workspace→path mapping to the host registry without setting focus."""
+    """Ensure the registry maps `workspace` to `path` without duplicating entries."""
     absolute = os.path.abspath(os.path.expanduser(path))
     if not os.path.isdir(absolute):
         raise ValueError(f"not a directory: {absolute}")
@@ -103,23 +105,433 @@ def _register_workspace(workspace: str, path: str) -> str:
     if not isinstance(projects, list):
         projects = []
         data["projects"] = projects
-    entry = next((p for p in projects if (p or {}).get("id") == workspace), None)
-    if entry is None:
-        entry = {
-            "id": workspace,
-            "name": workspace,
-            "path": absolute,
-            "workspace": workspace,
-            "created_at": int(time.time()),
-        }
-        projects.append(entry)
+
+    def _normalized_path(entry: dict) -> str:
+        raw = (entry or {}).get("path") or ""
+        return os.path.normcase(os.path.normpath(raw)) if raw else ""
+
+    def _effective_workspace(entry: dict) -> str:
+        return (entry or {}).get("workspace") or (entry or {}).get("name") or ""
+
+    def _assert_workspace_free(candidate_workspace: str, skip=None) -> None:
+        for other in projects:
+            if other is skip or not isinstance(other, dict):
+                continue
+            if _effective_workspace(other) == candidate_workspace:
+                other_name = other.get("name") or other.get("id") or "?"
+                other_path = other.get("path") or "?"
+                raise ValueError(
+                    f"workspace '{candidate_workspace}' is already used by "
+                    f"project '{other_name}' ({other_path})"
+                )
+
+    target = os.path.normcase(os.path.normpath(absolute))
+    existing = next(
+        (p for p in projects if isinstance(p, dict) and _normalized_path(p) == target),
+        None,
+    )
+    if existing is not None:
+        # Reuse the project registered for this path instead of adding a
+        # duplicate keyed by the workspace name.
+        if _effective_workspace(existing) == workspace:
+            return absolute
+        _assert_workspace_free(workspace, skip=existing)
+        existing["workspace"] = workspace
     else:
-        entry["path"] = absolute
-        entry["workspace"] = workspace
+        _assert_workspace_free(workspace)
+        projects.append(
+            {
+                "id": workspace,
+                "name": workspace,
+                "path": absolute,
+                "workspace": workspace,
+                "created_at": int(time.time()),
+            }
+        )
     os.makedirs(os.path.dirname(_registry_file()), exist_ok=True)
     with open(_registry_file(), "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
     return absolute
+
+
+# --- Index freshness ---------------------------------------------------------
+# Agents must be told when the index is stale or a scan/refresh is running,
+# and WHICH source files are not reflected in the graph yet (new files not
+# indexed, or files modified after their last indexed update).
+
+_SKIP_DIRS = {".git", ".zig-cache", "zig-pkg", "zig-out", "node_modules", ".coderag"}
+_SOURCE_EXTS = {".zig", ".cs", ".py"}
+_SKIP_EXCERPT_TYPES = {"EXPORTS", "COVERAGE", "IMPORT", "CHANGELOG", "NOTE"}
+# Watch-mode refreshes stamp the file mtime into the EXPORTS description;
+# LightRAG's node `updated_at` may stay at the older scan time, so this marker
+# is the authoritative "last indexed" timestamp for refreshed files.
+_EXPORTS_MTIME_RE = re.compile(r"\[MTIME=(\d+)\]")
+
+# Directories never descended into when looking for project roots or source
+# files: shared VCS/cache dirs plus common build outputs and virtualenvs.
+_PROJECT_SCAN_SKIP_DIRS = _SKIP_DIRS | {
+    ".godot",
+    "obj",
+    "bin",
+    ".venv",
+    "venv",
+    # Archived/retired projects are intentionally not indexed.
+    "archive",
+    "archives",
+}
+_PROJECT_MARKER_FILES = {"build.zig", "pyproject.toml"}
+
+
+def _is_project_root(files: list[str]) -> bool:
+    """True when a directory directly holds a project marker file."""
+    for fname in files:
+        if fname in _PROJECT_MARKER_FILES or fname.lower().endswith(".sln"):
+            return True
+    return False
+
+
+def _discover_project_roots(root: str) -> list[str]:
+    """Find project root directories under `root`.
+
+    A directory holding `build.zig`, `pyproject.toml` or any `*.sln` file is a
+    project root; its subtree is not searched further so caches, packages and
+    nested build outputs inside a project are not mistaken for separate
+    projects. Only files inside discovered project roots count toward index
+    freshness — intentionally unindexed trees outside any project (notes,
+    archives, prototypes) are ignored.
+    """
+    found: list[str] = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _PROJECT_SCAN_SKIP_DIRS]
+        if _is_project_root(files):
+            found.append(dirpath)
+            dirs[:] = []
+    return sorted(set(found))
+
+
+def _collect_source_files(
+    root: str, project_roots: list[str]
+) -> list[tuple[str, str]]:
+    """Return (absolute, root-relative) source files for freshness checks.
+
+    When project roots were discovered, only their source files are walked;
+    otherwise fall back to walking `root` itself so markerless repos still
+    get freshness reporting.
+    """
+    if project_roots:
+        walks = [(base, _PROJECT_SCAN_SKIP_DIRS) for base in project_roots]
+    else:
+        walks = [(root, _SKIP_DIRS)]
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for base, skip in walks:
+        for dirpath, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in skip]
+            for fname in files:
+                if os.path.splitext(fname)[1].lower() not in _SOURCE_EXTS:
+                    continue
+                full = os.path.join(dirpath, fname)
+                norm = _norm_path(full)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                rel = os.path.relpath(full, root).replace("\\", "/")
+                candidates.append((full, rel))
+    return candidates
+
+_GRAPH_CACHE_TTL = 2.0
+_graph_cache: dict[tuple[str, str], tuple[float, Any]] = {}
+_FRESHNESS_CACHE_TTL = 1.0
+_freshness_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def _norm_path(p: str) -> str:
+    """Normalize a path for case/separator-insensitive comparisons."""
+    return os.path.normcase(os.path.abspath(p))
+
+
+def _workspace_root(workspace: str) -> Optional[str]:
+    """Resolve the source root for `workspace` from env or the host registry."""
+    env_root = os.getenv("CODERAG_SOURCE_ROOT", "").strip()
+    if env_root and os.path.isdir(env_root):
+        return env_root
+    try:
+        data = _read_registry()
+    except (OSError, ValueError, TypeError):
+        return None
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(projects, list):
+        return None
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        if (
+            (project.get("workspace") or project.get("name")) == workspace
+            or project.get("name") == workspace
+        ):
+            path = project.get("path")
+            if isinstance(path, str) and os.path.isdir(path):
+                return path
+    return None
+
+
+async def _cached_graph(client: Any, workspace: str) -> Any:
+    """Fetch the full graph, cached briefly per (base_url, workspace)."""
+    key = (str(getattr(client, "base_url", "") or ""), workspace or "")
+    now = time.monotonic()
+    cached = _graph_cache.get(key)
+    if cached is not None and now - cached[0] < _GRAPH_CACHE_TTL:
+        return cached[1]
+    graph = await client.get_knowledge_graph(label="*")
+    _graph_cache[key] = (time.monotonic(), graph)
+    return graph
+
+
+async def _index_freshness(
+    client: Any, workspace: str, graph: Any = None
+) -> dict[str, Any]:
+    """Compare the indexed graph with the source tree to report staleness.
+
+    Reports files not yet in the graph and files modified after their indexed
+    update, plus the host scan state (`/coderag/status`). Callers that already
+    hold the full graph may pass it via `graph` to avoid a second fetch.
+    Never raises: on failure it returns a best-effort dict carrying an `error`.
+    """
+    ws = workspace or ""
+    key = (str(getattr(client, "base_url", "") or ""), ws)
+    now = time.monotonic()
+    cached = _freshness_cache.get(key)
+    if cached is not None and now - cached[0] < _FRESHNESS_CACHE_TTL:
+        return cached[1]
+
+    root: Optional[str] = None
+    project_roots: list[str] = []
+    project_labels: list[str] = []
+    try:
+        root = _workspace_root(ws)
+        project_roots = _discover_project_roots(root) if root else []
+        if root:
+            project_labels = [
+                os.path.relpath(p, root).replace("\\", "/") for p in project_roots
+            ][:20]
+        status: dict[str, Any] = {}
+        try:
+            raw_status = await client.get_scan_status()
+            if isinstance(raw_status, dict):
+                status = raw_status
+        except Exception:
+            status = {}
+        state = str(status.get("state") or "unknown")
+        in_progress = state.lower() == "scanning"
+
+        try:
+            if graph is None:
+                graph = await _cached_graph(client, ws)
+            nodes = getattr(graph, "nodes", None)
+            if nodes is None and isinstance(graph, dict):
+                nodes = graph.get("nodes")
+            file_updated: dict[str, float] = {}
+            for node in nodes or []:
+                if not isinstance(node, dict):
+                    continue
+                props = node.get("properties") or {}
+                fp = props.get("file_path") or node.get("file_path") or ""
+                if not fp:
+                    continue
+                norm = _norm_path(str(fp))
+                raw_u = props.get("updated_at") or props.get("created_at") or 0
+                try:
+                    updated = float(raw_u)
+                except (TypeError, ValueError):
+                    updated = 0.0
+                etype = str(props.get("entity_type") or "").upper()
+                if etype == "EXPORTS":
+                    desc = props.get("description") or node.get("description") or ""
+                    match = _EXPORTS_MTIME_RE.search(str(desc))
+                    if match:
+                        try:
+                            updated = max(updated, float(match.group(1)))
+                        except (TypeError, ValueError):
+                            pass
+                if norm not in file_updated or updated > file_updated[norm]:
+                    file_updated[norm] = updated
+        except Exception as exc:
+            result = {
+                "workspace": ws,
+                "root": root,
+                "indexed_files": 0,
+                "unindexed_files": [],
+                "modified_files": [],
+                "unindexed_count": 0,
+                "modified_count": 0,
+                "pending_count": 0,
+                "stale": in_progress,
+                "rescan_in_progress": in_progress,
+                "scan_state": state,
+                "scan_stage": status.get("stage") or "",
+                "scan_message": status.get("message") or "",
+                "scan_detail": status.get("detail") or "",
+                "scan_updated_at": status.get("updated_at") or 0,
+                "project_roots": project_labels,
+                "error": str(exc),
+            }
+            _freshness_cache[key] = (time.monotonic(), result)
+            return result
+
+        unindexed: list[str] = []
+        modified: list[str] = []
+        if root:
+            for full, rel in _collect_source_files(root, project_roots):
+                norm = _norm_path(full)
+                if norm not in file_updated:
+                    unindexed.append(rel)
+                else:
+                    try:
+                        mtime = os.path.getmtime(full)
+                    except OSError:
+                        continue
+                    if mtime > file_updated[norm] + 3.0:
+                        modified.append(rel)
+
+        result = {
+            "workspace": ws,
+            "root": root,
+            "project_roots": project_labels,
+            "indexed_files": len(file_updated),
+            "unindexed_files": sorted(unindexed)[:50],
+            "modified_files": sorted(modified)[:50],
+            "unindexed_count": len(unindexed),
+            "modified_count": len(modified),
+            "pending_count": len(unindexed) + len(modified),
+            "stale": bool(unindexed or modified),
+            "rescan_in_progress": in_progress,
+            "scan_state": state,
+            "scan_stage": status.get("stage") or "",
+            "scan_message": status.get("message") or "",
+            "scan_detail": status.get("detail") or "",
+            "scan_updated_at": status.get("updated_at") or 0,
+        }
+        _freshness_cache[key] = (time.monotonic(), result)
+        return result
+    except Exception as exc:
+        return {
+            "workspace": ws,
+            "root": root,
+            "indexed_files": 0,
+            "unindexed_files": [],
+            "modified_files": [],
+            "unindexed_count": 0,
+            "modified_count": 0,
+            "pending_count": 0,
+            "stale": False,
+            "rescan_in_progress": False,
+            "scan_state": "unknown",
+            "scan_stage": "",
+            "scan_message": "",
+            "scan_detail": "",
+            "scan_updated_at": 0,
+            "project_roots": project_labels,
+            "error": str(exc),
+        }
+
+
+def _stale_warning(fresh: dict[str, Any]) -> str:
+    """Concise agent-facing warning when the index is stale or mid-rescan."""
+    unindexed = list(fresh.get("unindexed_files") or [])
+    modified = list(fresh.get("modified_files") or [])
+    pending = unindexed + modified
+    pending_count = int(fresh.get("pending_count") or len(pending))
+    rescan = "yes" if fresh.get("rescan_in_progress") else "no"
+    if pending_count:
+        shown = pending[:8]
+        names = ", ".join(shown)
+        if pending_count > len(shown):
+            names += f", ... (+{pending_count - len(shown)} more)"
+        return (
+            f"Index may be stale: {pending_count} file(s) not yet indexed or "
+            f"modified since indexing ({names}), rescan in progress: {rescan}. "
+            "Wait for the rescan or run `coderag scan` before concluding "
+            "something is absent."
+        )
+    return (
+        "Index refresh is currently in progress "
+        f"(state={fresh.get('scan_state', 'scanning')}, rescan in progress: "
+        f"{rescan}). Wait for the rescan or run `coderag scan` before "
+        "concluding something is absent."
+    )
+
+
+def _read_file_lines_cached(path: str, cache: dict[str, list[str]]) -> list[str]:
+    """Read a file's lines once per call; missing/unreadable files yield []."""
+    if path in cache:
+        return cache[path]
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    cache[path] = lines
+    return lines
+
+
+def _enrich_query_entities(
+    entities: list[Any],
+    nodes_by_name: dict[str, dict[str, Any]],
+    root: Optional[str],
+) -> None:
+    """Attach graph spans, file paths and a bounded source excerpt per entity."""
+    file_lines: dict[str, list[str]] = {}
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        name = ent.get("entity_name") or ent.get("name") or ent.get("id") or ""
+        node = nodes_by_name.get(str(name)) if name else None
+        props = (node or {}).get("properties") or {}
+        fp = ent.get("file_path") or props.get("file_path") or ""
+        if fp:
+            ent["file_path"] = fp
+        try:
+            sl = int(props.get("start_line") or 0)
+        except (TypeError, ValueError):
+            sl = 0
+        try:
+            el = int(props.get("end_line") or 0)
+        except (TypeError, ValueError):
+            el = 0
+        if sl > 0:
+            ent["start_line"] = sl
+        if el > 0:
+            ent["end_line"] = el
+        etype = str(
+            ent.get("type")
+            or ent.get("entity_type")
+            or props.get("entity_type")
+            or ""
+        ).upper()
+        if not fp or sl <= 0 or etype in _SKIP_EXCERPT_TYPES:
+            continue
+        path = str(fp)
+        if not os.path.isfile(path) and root:
+            candidate = os.path.join(root, path)
+            if os.path.isfile(candidate):
+                path = candidate
+        lines = _read_file_lines_cached(path, file_lines)
+        if not lines:
+            continue
+        start = max(1, sl)
+        end = min(max(el, sl), start + 24, len(lines))
+        if start > len(lines) or end < start:
+            continue
+        excerpt_lines: list[str] = []
+        total_chars = 0
+        for lineno in range(start, end + 1):
+            line = f"{lineno}: {lines[lineno - 1].rstrip()}"
+            if excerpt_lines and total_chars + len(line) + 1 > 1500:
+                break
+            excerpt_lines.append(line)
+            total_chars += len(line) + 1
+        if excerpt_lines:
+            ent["source_excerpt"] = "\n".join(excerpt_lines)
 
 
 @mcp_server.tool(name="set_workspace")
@@ -178,7 +590,7 @@ async def get_related_files(
 async def get_file_dependencies(
     ctx: Context, file_path: str, page: int = 1, per_page: int = 100
 ) -> dict:
-    """Files that depend on or are depended on by a given file, e.g. "src/Services/OrderService.cs". See `coderag --agent-help`.
+    """Files that depend on or are depended on by a given file, e.g. "src/Services/OrderService.cs". Includes `freshness` (files not yet indexed / modified since indexing, scan state); when the file is missing and the index is stale, a `warning` and `pending_matching_files` are included. See `coderag --agent-help`.
 
     Args:
         file_path: Source file path to query.
@@ -204,6 +616,28 @@ async def get_file_dependencies(
     page_items, meta = paginate(data["entities"], page, per_page)
     data["entities"] = page_items
     data["pagination"] = meta
+    fresh = await _index_freshness(client, _session_workspace(ctx))
+    data["freshness"] = fresh
+    if data.get("not_found") and (
+        fresh.get("stale") or fresh.get("rescan_in_progress")
+    ):
+        base = os.path.basename(file_path).lower()
+        pending = list(fresh.get("unindexed_files") or []) + list(
+            fresh.get("modified_files") or []
+        )
+        matches = [
+            p
+            for p in pending
+            if base and (p.lower().endswith(base) or base in p.lower())
+        ]
+        data["pending_matching_files"] = matches
+        if matches:
+            data["warning"] = (
+                "File may not be indexed yet; pending file(s) match: "
+                f"{', '.join(matches[:8])}. " + _stale_warning(fresh)
+            )
+        else:
+            data["warning"] = _stale_warning(fresh)
     return data
 
 
@@ -248,11 +682,18 @@ async def get_file_stats() -> dict:
 
 @mcp_server.tool(name="exists_in_codebase")
 async def check_entity_exists(ctx: Context, entity_name: str) -> dict:
-    """True if a class, method, interface, property, namespace, or enum is in the codebase by qualified name (e.g. "MyApp.OrderService.PlaceOrder"). See `coderag --agent-help`."""
+    """True if a class, method, interface, property, namespace, or enum is in the codebase by qualified name (e.g. "MyApp.OrderService.PlaceOrder"), or module-qualified name for languages whose analyser emits unqualified members (e.g. "puppet.walkPose" for `walkPose` in `puppet.zig`). Includes `freshness`; adds a `warning` when the entity is missing and the index is stale or a rescan is in progress. See `coderag --agent-help`."""
     client = _client_for(ctx)
     try:
         result = await client.check_entity_exists(entity_name)
-        return _serialize(result)
+        data = _serialize(result)
+        fresh = await _index_freshness(client, _session_workspace(ctx))
+        data["freshness"] = fresh
+        if not data.get("exists") and (
+            fresh.get("stale") or fresh.get("rescan_in_progress")
+        ):
+            data["warning"] = _stale_warning(fresh)
+        return data
     except LightRAGError as e:
         return _error("check_entity_exists", e)
     except Exception as e:
@@ -269,7 +710,7 @@ async def get_knowledge_graph(
     page: int = 1,
     per_page: int = 100,
 ) -> dict:
-    """Overview of the codebase graph. `view="summary"` (default) always reports full-graph counts (total nodes/edges, nodes by type, edges by keyword, files indexed) — start here to size up the codebase. `view="graph"` returns one page of nodes+edges. `max_depth` only affects `view="graph"` (1=top-level types, 2=+members, 3=all); summary always counts the full graph. See `coderag --agent-help`.
+    """Overview of the codebase graph. `view="summary"` (default) always reports full-graph counts (total nodes/edges, nodes by type, edges by keyword, files indexed) plus `freshness` (files not yet indexed / modified since indexing and scan state) — start here to size up the codebase. `view="graph"` returns one page of nodes+edges. `max_depth` only affects `view="graph"` (1=top-level types, 2=+members, 3=all); summary always counts the full graph. See `coderag --agent-help`.
 
     `page`/`per_page` (1-based, default 100) provide uniform pagination.
     Legacy `limit`/`offset` are still accepted: if either differs from its
@@ -314,6 +755,9 @@ async def get_knowledge_graph(
             data = _serialize(summary)
             _, meta = paginate(range(data["total_nodes"]), page, per_page)
             data["pagination"] = meta
+            data["freshness"] = await _index_freshness(
+                client, _session_workspace(ctx), graph=full
+            )
             return data
         graph = await client.get_knowledge_graph(max_depth=depth)
         result = client.paginate_graph(
@@ -382,15 +826,236 @@ async def list_notes_alias(ctx: Context, entity_name: str) -> dict:
     return await get_notes_for_node(ctx, entity_name)
 
 
+# --- Caller-intent fast path -------------------------------------------------
+# "who calls X" / "callers of X" are answered directly from the graph's
+# incoming `calls` edges instead of noisy vector search.
+
+_CALLER_INTENT_RE = re.compile(
+    r"^(?:who\s+calls?|callers?\s+(?:of|for)|find\s+callers?\s+(?:of|for)?|"
+    r"who\s+references?)\s+([A-Za-z_][A-Za-z0-9_.:]*)",
+    re.IGNORECASE,
+)
+
+_CALLERS_NOT_FOUND_NOTE = (
+    "Entity '{target}' not found in the graph; the index may be stale "
+    "(see freshness)."
+)
+_CALLERS_NONE_NOTE = (
+    "No incoming 'calls' edges recorded for '{target}'. Zig call resolution "
+    "is conservative (untyped/dynamic receivers are dropped); try "
+    "file_dependencies or query_codebase with the file path."
+)
+
+
+def _parse_caller_query(query: str) -> str:
+    """Return the target entity for a caller-intent query, else ""."""
+    match = _CALLER_INTENT_RE.match((query or "").strip())
+    if not match:
+        return ""
+    return match.group(1).rstrip("?.:,;")
+
+
+def _caller_graph_nodes(graph: Any) -> list[dict[str, Any]]:
+    nodes = getattr(graph, "nodes", None)
+    if nodes is None and isinstance(graph, dict):
+        nodes = graph.get("nodes")
+    return [n for n in (nodes or []) if isinstance(n, dict)]
+
+
+def _caller_graph_edges(graph: Any) -> list[dict[str, Any]]:
+    edges = getattr(graph, "edges", None)
+    if edges is None and isinstance(graph, dict):
+        edges = graph.get("edges")
+    return [e for e in (edges or []) if isinstance(e, dict)]
+
+
+def _node_lookup_keys(node: dict[str, Any]) -> set[str]:
+    """Every id/name key a graph node can be referenced by."""
+    props = node.get("properties") or {}
+    keys = {
+        node.get("id"),
+        node.get("name"),
+        _node_name(node),
+        props.get("entity_name"),
+        props.get("entity_id"),
+    }
+    return {str(k) for k in keys if k}
+
+
+def _resolve_caller_target(
+    nodes: list[dict[str, Any]], target: str
+) -> Optional[dict[str, Any]]:
+    """Resolve an exact name/id, else a unique qualified-suffix match."""
+    wanted = target.strip().lower()
+    if not wanted:
+        return None
+    suffix = "." + wanted
+    suffix_matches: list[dict[str, Any]] = []
+    for node in nodes:
+        keys = {k.lower() for k in _node_lookup_keys(node)}
+        if wanted in keys:
+            return node
+        if any(k.endswith(suffix) for k in keys):
+            suffix_matches.append(node)
+    distinct: dict[tuple[str, str], dict[str, Any]] = {}
+    for node in suffix_matches:
+        distinct[(str(node.get("id") or ""), str(_node_name(node) or ""))] = node
+    if len(distinct) == 1:
+        return next(iter(distinct.values()))
+    return None
+
+
+def _is_call_edge(edge: dict[str, Any]) -> bool:
+    props = edge.get("properties") or {}
+    kw = str(props.get("keywords") or edge.get("keywords") or "").lower()
+    desc = str(props.get("description") or edge.get("description") or "").lower()
+    return "calls" in kw or " calls " in desc
+
+
+def _collect_callers(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    target_node: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build caller entities + relationships from incoming `calls` edges."""
+    target_keys = {k.lower() for k in _node_lookup_keys(target_node)}
+    nodes_by_key: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        for key in _node_lookup_keys(node):
+            nodes_by_key.setdefault(key.lower(), node)
+
+    entities: list[dict[str, Any]] = []
+    relationships: list[dict[str, Any]] = []
+    seen_callers: set[str] = set()
+    for edge in edges:
+        if not _is_call_edge(edge):
+            continue
+        src, tgt = edge_endpoints(edge)
+        if str(tgt).lower() not in target_keys:
+            continue
+        caller_id = str(src)
+        if not caller_id:
+            continue
+        caller_node = nodes_by_key.get(caller_id.lower())
+        props = (caller_node or {}).get("properties") or {}
+        caller_name = str(
+            (caller_node or {}).get("id")
+            or _node_name(caller_node or {})
+            or caller_id
+        )
+        edge_props = edge.get("properties") or {}
+        if caller_name not in seen_callers:
+            seen_callers.add(caller_name)
+            entities.append(
+                {
+                    "entity_name": caller_name,
+                    "entity_type": props.get("entity_type", ""),
+                    "description": props.get("description", ""),
+                    "source_id": props.get("source_id", ""),
+                    "file_path": (
+                        props.get("file_path")
+                        or (caller_node or {}).get("file_path", "")
+                    ),
+                    "created_at": (
+                        props.get("updated_at") or props.get("created_at") or ""
+                    ),
+                    "start_line": props.get("start_line", 0),
+                    "end_line": props.get("end_line", 0),
+                }
+            )
+        relationships.append(
+            {
+                "src_id": caller_id,
+                "tgt_id": str(tgt),
+                "description": edge_props.get("description")
+                or edge.get("description", ""),
+                "keywords": edge_props.get("keywords")
+                or edge.get("keywords", ""),
+                "weight": edge_props.get("weight", edge.get("weight", 0)),
+                "source_id": edge_props.get("source_id")
+                or edge.get("source_id", ""),
+                "file_path": edge_props.get("file_path")
+                or edge.get("file_path", ""),
+            }
+        )
+    return entities, relationships
+
+
+async def _query_callers(
+    ctx: Context, client: Any, target: str, page: int, per_page: int
+) -> dict:
+    """Answer a caller-intent query from the graph's incoming `calls` edges."""
+    page, per_page = normalize_page_args(page, per_page)
+    ws = _session_workspace(ctx)
+    graph = await _cached_graph(client, ws)
+    root = _workspace_root(ws)
+    nodes = _caller_graph_nodes(graph)
+    edges = _caller_graph_edges(graph)
+
+    nodes_by_name: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        for key in _node_lookup_keys(node):
+            nodes_by_name.setdefault(key, node)
+
+    target_node = _resolve_caller_target(nodes, target)
+    metadata: dict[str, Any] = {
+        "query_mode": "callers",
+        "target": target,
+        "caller_count": 0,
+    }
+    entities: list[dict[str, Any]] = []
+    relationships: list[dict[str, Any]] = []
+    if target_node is None:
+        metadata["note"] = _CALLERS_NOT_FOUND_NOTE.format(target=target)
+    else:
+        entities, relationships = _collect_callers(nodes, edges, target_node)
+        metadata["caller_count"] = len(entities)
+        if not entities:
+            metadata["note"] = _CALLERS_NONE_NOTE.format(target=target)
+
+    total = len(entities)
+    page_entities, pagination = paginate(entities, page, per_page)
+    start = (page - 1) * per_page
+    page_rels = relationships[start : start + per_page]
+    _enrich_query_entities(page_entities, nodes_by_name, root)
+
+    inner = {
+        "entities": page_entities,
+        "relationships": page_rels,
+        "chunks": [],
+        "references": [],
+    }
+    data: dict[str, Any] = {
+        "status": "success",
+        "message": "Query processed successfully",
+        "data": inner,
+        "metadata": metadata,
+        "pagination": pagination,
+    }
+    fresh = await _index_freshness(client, ws, graph=graph)
+    data["freshness"] = fresh
+    if fresh.get("stale") or fresh.get("rescan_in_progress"):
+        data["warning"] = _stale_warning(fresh)
+    return data
+
+
 @mcp_server.tool(name="query_codebase")
 async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 100) -> dict:
-    """Semantic vector search over the codebase — no LLM involved: the query is embedded with the configured embedding model and matched against entity/relationship vector stores. Returns matching entities (with source spans when known) and relationships. Note: text-chunk hits only exist for prose documents ingested via LLM ingestion — indexed source files live in the graph, not the chunk store; use get_source(entity_name) for exact code lines. See `coderag --agent-help`.
+    """Semantic vector search over the codebase — no LLM involved: the query is embedded with the configured embedding model and matched against entity/relationship vector stores. Returns matching entities (with `file_path`, `start_line`/`end_line` and a `source_excerpt` from the current file when known) and relationships filtered to edges between the returned entities; freshness info (files not yet indexed / modified since indexing and whether a rescan is in progress) is attached with a `warning` when stale. Caller-intent queries ("who calls X", "callers of X", "who references X") bypass vector search and answer directly from the graph's incoming `calls` edges. Note: text-chunk hits only exist for prose documents ingested via LLM ingestion — indexed source files live in the graph, not the chunk store; use get_source(entity_name) for exact code lines. See `coderag --agent-help`.
 
     Pagination: ``page`` (1-based, default 1) and ``per_page`` (default 100,
     max 1000) bound all four result lists.  The ``pagination`` metadata
     describes the ``entities`` list.
     """
     client = _client_for(ctx)
+    caller_target = _parse_caller_query(query)
+    if caller_target:
+        try:
+            return await _query_callers(ctx, client, caller_target, page, per_page)
+        except LightRAGError as e:
+            return _error("query_data", e)
+        except Exception as e:
+            return _error("query_data", e)
     try:
         result = await client.query_data(query)
         data = _serialize(result)
@@ -403,6 +1068,66 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
         if not isinstance(inner, dict):
             inner = {}
 
+        ws = _session_workspace(ctx)
+        root = _workspace_root(ws)
+        graph = None
+        try:
+            graph = await _cached_graph(client, ws)
+        except Exception:
+            graph = None
+
+        # Build a name -> graph node lookup for spans and file paths.
+        nodes_by_name: dict[str, dict[str, Any]] = {}
+        if graph is not None:
+            graph_nodes = getattr(graph, "nodes", None)
+            if graph_nodes is None and isinstance(graph, dict):
+                graph_nodes = graph.get("nodes")
+            for node in graph_nodes or []:
+                if not isinstance(node, dict):
+                    continue
+                props = node.get("properties") or {}
+                for key in (
+                    node.get("id"),
+                    _node_name(node),
+                    props.get("entity_name"),
+                    props.get("entity_id"),
+                ):
+                    if key and str(key) not in nodes_by_name:
+                        nodes_by_name[str(key)] = node
+
+        # Only filter/enrich when the graph is reachable; otherwise return the
+        # raw query payload rather than guessing which relationships are noise.
+        if graph is not None:
+            entities_raw = inner.get("entities")
+            if isinstance(entities_raw, list):
+                returned_names: set[str] = set()
+                for ent in entities_raw:
+                    if not isinstance(ent, dict):
+                        continue
+                    for key in ("entity_name", "name", "id"):
+                        val = ent.get(key)
+                        if val:
+                            returned_names.add(str(val))
+                relationships_raw = inner.get("relationships")
+                if isinstance(relationships_raw, list):
+                    filtered_rels = []
+                    for rel in relationships_raw:
+                        if not isinstance(rel, dict):
+                            continue
+                        src = (
+                            rel.get("src_id")
+                            or rel.get("source")
+                            or rel.get("source_entity")
+                        )
+                        tgt = (
+                            rel.get("tgt_id")
+                            or rel.get("target")
+                            or rel.get("target_entity")
+                        )
+                        if src in returned_names and tgt in returned_names:
+                            filtered_rels.append(rel)
+                    inner["relationships"] = filtered_rels
+
         # Capture pre-pagination entity count for metadata.
         entities_list = inner.get("entities", [])
         total = len(entities_list) if isinstance(entities_list, list) else 0
@@ -411,6 +1136,10 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
         for key in ("entities", "relationships", "chunks", "references"):
             if key in inner and isinstance(inner[key], list):
                 inner[key], _ = paginate(inner[key], page, per_page)
+
+        # Enrich the paged entities with graph spans and bounded code excerpts.
+        if isinstance(inner.get("entities"), list):
+            _enrich_query_entities(inner["entities"], nodes_by_name, root)
 
         data["pagination"] = {
             "page": page,
@@ -422,6 +1151,10 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
                 page + 1 if page < max(1, (total + per_page - 1) // per_page) else None
             ),
         }
+        fresh = await _index_freshness(client, ws)
+        data["freshness"] = fresh
+        if fresh.get("stale") or fresh.get("rescan_in_progress"):
+            data["warning"] = _stale_warning(fresh)
         return data
     except LightRAGError as e:
         return _error("query_data", e)
@@ -431,7 +1164,7 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
 
 @mcp_server.tool(name="index_coverage")
 async def index_coverage(ctx: Context) -> dict:
-    """Disclose what the indexer did and did NOT index: per-project file counts, skipped files with reasons, and scan timestamps — so silent coverage gaps become visible. Requires a scan with COVERAGE reporting (coderag >= current). See `coderag --agent-help`."""
+    """Disclose what the indexer did and did NOT index: per-project file counts, skipped files with reasons, and scan timestamps — so silent coverage gaps become visible. Also reports `freshness`: files not yet indexed or modified since indexing, plus whether a scan/refresh is currently in progress. Requires a scan with COVERAGE reporting (coderag >= current). See `coderag --agent-help`."""
     client = _client_for(ctx)
     try:
         graph = await client.get_knowledge_graph(label="*")
@@ -466,6 +1199,7 @@ async def index_coverage(ctx: Context) -> dict:
         "projects": projects,
         "project_count": len(projects),
         "total_files_skipped": total_skipped,
+        "freshness": await _index_freshness(client, _session_workspace(ctx)),
         "hint": (
             "No COVERAGE records found means the last scan predates coverage "
             "reporting — re-run 'coderag scan' to populate."
@@ -541,18 +1275,15 @@ async def what_changed(
 
 
 def _resolve_source_root(workspace: str) -> str:
-    """Resolve the session workspace's source root from the host registry."""
-    if workspace:
-        try:
-            for project in _read_registry().get("projects") or []:
-                if not isinstance(project, dict):
-                    continue
-                if project.get("id") == workspace or project.get("workspace") == workspace:
-                    path = str(project.get("path") or "").strip()
-                    if path and os.path.isdir(path):
-                        return path
-        except (OSError, ValueError, TypeError):
-            pass
+    """Resolve the session workspace's source root from the host registry.
+
+    Matches the registry entries a normal `coderag scan` writes (id = hash,
+    name = workspace) via `_workspace_root`, which also honours
+    CODERAG_SOURCE_ROOT. Falls back to the legacy SOURCE_ROOT env var.
+    """
+    root = _workspace_root(workspace)
+    if root:
+        return root
     return os.getenv("SOURCE_ROOT", "").strip()
 
 
@@ -565,14 +1296,15 @@ async def get_source(
     end_line: int = 0,
     max_lines: int = 120,
 ) -> dict:
-    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. The source root follows this session's workspace; SOURCE_ROOT is a fallback. See `coderag --agent-help`."""
+    """Read exact source lines for an entity using its indexed span — turns a graph hit into a surgical read without leaving coderag. `entity_name` resolves exactly first, then by unique qualified suffix or module-qualified name (e.g. "puppet.walkPose", "camp_view.Bunny.playback"). The source root follows this session's workspace; SOURCE_ROOT is a fallback. See `coderag --agent-help`."""
     root = _resolve_source_root(_session_workspace(ctx))
     if not root:
         return _error(
             "get_source",
             RuntimeError(
-                "No source root available. Call init_workspace(workspace, path) "
-                "for this session, or set SOURCE_ROOT to the analyzed workspace."
+                f"No source root available for workspace "
+                f"'{_session_workspace(ctx)}'. Register it with "
+                "init_workspace(workspace, path) or set SOURCE_ROOT."
             ),
         )
     client = _client_for(ctx)
@@ -629,7 +1361,7 @@ async def get_node_details(
     page: int = 1,
     per_page: int = 100,
 ) -> dict:
-    """Unified node lookup with per-view response shapes: "details" (default; entity + incoming/outgoing relations, depth-filtered via structural keywords), "relations" (only edges touching the node, optional `relation_type` filter), "neighbors" (1-hop neighbor entities + connecting edges, capped by `limit`, totals + `truncated` flag included). Names resolve exactly first, then unique qualified suffix (e.g. "Snake.Tile" finds "Ns.Snake.Tile"). See `coderag --agent-help`.
+    """Unified node lookup with per-view response shapes: "details" (default; entity + incoming/outgoing relations, depth-filtered via structural keywords), "relations" (only edges touching the node, optional `relation_type` filter), "neighbors" (1-hop neighbor entities + connecting edges, capped by `limit`, totals + `truncated` flag included). Names resolve exactly first, then unique qualified suffix (e.g. "Snake.Tile" finds "Ns.Snake.Tile"), then unique module-qualified name (e.g. "puppet.walkPose" finds `walkPose` in `puppet.zig`). See `coderag --agent-help`.
 
     Pagination: ``page`` (1-based, default 1) and ``per_page`` (default 100,
     max 1000) apply to all list-valued keys.  The legacy ``limit`` parameter
@@ -725,7 +1457,7 @@ async def get_nodes(
     name: str = "",
     file_path: str = "",
     connected_to: str = "",
-    file_match: str = "contains",
+    file_match: str = "auto",
     limit: int = 100,
     offset: int = 0,
     page: int = 1,
@@ -733,8 +1465,8 @@ async def get_nodes(
 ) -> dict:
     """Filter nodes by any combination of:
     `entity_type` (stored type name; omit to include all types — exact values depend on the analyser and a graph may span multiple languages),
-    `name` (substring),
-    `file_path` (+ `file_match`: "contains" default or "exact"),
+    `name` (substring, or module-qualified name like `puppet.walkPose`),
+    `file_path` (+ `file_match`: "auto" default = exact path or path-boundary suffix so "main.zig" matches "src/main.zig" but not "src/bake_main.zig"; "contains" for substring matching; "exact" for normalized full-path equality),
     `connected_to` (only nodes touching this one).
     Empty/omitted filters are no-ops; all filters AND-combine. Paginated via `limit`/`offset` (legacy) or `page`/`per_page` (1-based, default 100). If either legacy arg differs from its default (limit!=100 or offset!=0) it is authoritative and overrides page/per_page; otherwise offset/limit are derived from page/per_page. Entities include `start_line`/`end_line` source spans when known. See `coderag --agent-help`.
     """

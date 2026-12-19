@@ -1099,6 +1099,14 @@ func mcpCmd(c *cli.Context) error {
 		return fmt.Errorf("failed to ensure MCP services: %w", err)
 	}
 
+	// Progress reporter for the watchdog's background graph updates (the
+	// MCP bridge blocks here until the session ends, so the reporter and
+	// status.Default stay live for the whole watchdog lifetime).
+	rep := status.New("http://127.0.0.1:9623")
+	restoreRep := status.SetDefault(rep)
+	defer restoreRep()
+	defer rep.Close()
+
 	go startWatchdogBackground(inputDir, ws)
 
 	log.Print("Connecting to MCP SSE bridge...")

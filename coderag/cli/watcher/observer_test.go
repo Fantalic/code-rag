@@ -220,3 +220,50 @@ func TestCollectSubmoduleDirs(t *testing.T) {
 		t.Fatalf("expected submodules %v, got %v", want, got)
 	}
 }
+
+func TestResyncFilesystemEnqueuesChangedFiles(t *testing.T) {
+	dir := t.TempDir()
+	changed := filepath.Join(dir, "changed.cs")
+	created := filepath.Join(dir, "created.cs")
+	same := filepath.Join(dir, "same.cs")
+	for _, p := range []string{changed, created, same} {
+		if err := os.WriteFile(p, []byte("class X {}"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := NewWatcher(&Config{InputDir: dir, UseGit: false, LightRAGConfig: &crud.Config{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHash, err := fileHash(same)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.fileHashes[changed] = "stale-hash"
+	w.fileHashes[same] = sameHash
+
+	w.resyncFilesystem()
+
+	got := make(map[string]string)
+drain:
+	for {
+		select {
+		case ev := <-w.workQueue:
+			got[ev.Path] = ev.ChangeType
+		default:
+			break drain
+		}
+	}
+	if got[changed] != "modified" {
+		t.Errorf("changed.cs: got %q want modified", got[changed])
+	}
+	if got[created] != "created" {
+		t.Errorf("created.cs: got %q want created", got[created])
+	}
+	if _, ok := got[same]; ok {
+		t.Errorf("same.cs should not be enqueued, got %q", got[same])
+	}
+	if len(got) != 2 {
+		t.Errorf("expected exactly 2 events, got %v", got)
+	}
+}

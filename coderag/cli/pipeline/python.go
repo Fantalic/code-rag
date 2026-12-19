@@ -129,6 +129,14 @@ func applyPythonResultsCounted(filePath string, client *crud.Config, results []A
 	}
 
 	oldEntityMap := entitySliceToMap(currentEntities)
+	// Python diffs must only touch Python entities: a mixed-language
+	// workspace also holds Zig/C# nodes, which this analyser run did not
+	// emit and must never be treated as deleted.
+	for name, props := range oldEntityMap {
+		if !strings.HasSuffix(strings.ToLower(getString(props, "file_path")), ".py") {
+			delete(oldEntityMap, name)
+		}
+	}
 	newEntityMap := parserEntitiesToMap(entities)
 
 	entityActions := diff.DiffEntities(oldEntityMap, newEntityMap)
@@ -167,6 +175,15 @@ func applyPythonResultsCounted(filePath string, client *crud.Config, results []A
 	}
 
 	oldRelMap := loadCurrentRelations(client)
+	// Keep only Python-owned relations in the diff scope (same reasoning as
+	// the entity filter above).
+	for key, rel := range oldRelMap {
+		fp := strings.ToLower(getString(rel, "file_path"))
+		sid := strings.ToLower(getString(rel, "source_id"))
+		if !strings.HasSuffix(fp, ".py") && !strings.Contains(sid, ".py") {
+			delete(oldRelMap, key)
+		}
+	}
 	newRelMap := parserRelationsToMap(relations)
 	relActions := diff.DiffRelations(oldRelMap, newRelMap)
 
@@ -286,7 +303,7 @@ func RunPythonAnalyser(projectDir string, outputDir string) ([]AnalyserResult, e
 
 	cmd := exec.Command(interpreter, script, "scan", "--dir", projectDir, "--output", outputDir)
 	proc.HideWindow(cmd)
-	cmd.Stdout = os.Stdout
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 
 	log.Printf("Running Python analyser on %s -> %s", projectDir, outputDir)

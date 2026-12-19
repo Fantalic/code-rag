@@ -385,7 +385,7 @@ func RunCSharpAnalyser(sln string, outputDir string) ([]AnalyserResult, error) {
 
 	cmd := exec.Command(analyserExe, "scan", "--solution", sln, "--output", outputDir)
 	proc.HideWindow(cmd)
-	cmd.Stdout = os.Stdout
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 
 	log.Printf("Running C# analyser on %s -> %s", sln, outputDir)
