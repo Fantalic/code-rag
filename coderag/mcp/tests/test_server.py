@@ -139,7 +139,14 @@ class TestQueryCodebaseTool:
 
         sig = inspect.signature(server_module.query_data)
         assert "mode" not in sig.parameters
-        assert list(sig.parameters) == ["ctx", "query", "page", "per_page"]
+        assert list(sig.parameters) == [
+            "ctx",
+            "query",
+            "page",
+            "per_page",
+            "path_filter",
+            "entity_type",
+        ]
 
     def test_tool_docstring_documents_vector_search(self):
         tools_list = None

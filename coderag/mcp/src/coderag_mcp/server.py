@@ -9,6 +9,7 @@ startup from `mcp_server.list_tools()`.
 """
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import logging
@@ -241,7 +242,7 @@ def _collect_source_files(
 
 _GRAPH_CACHE_TTL = 2.0
 _graph_cache: dict[tuple[str, str], tuple[float, Any]] = {}
-_FRESHNESS_CACHE_TTL = 1.0
+_FRESHNESS_CACHE_TTL = 0.0
 _freshness_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
@@ -362,6 +363,7 @@ async def _index_freshness(
                 "indexed_files": 0,
                 "unindexed_files": [],
                 "modified_files": [],
+                "pending_files": [],
                 "unindexed_count": 0,
                 "modified_count": 0,
                 "pending_count": 0,
@@ -378,28 +380,41 @@ async def _index_freshness(
             _freshness_cache[key] = (time.monotonic(), result)
             return result
 
-        unindexed: list[str] = []
-        modified: list[str] = []
+        # Keep (mtime, rel) pairs so callers see the most recently edited
+        # files first; tie-break on the relative path for stable ordering.
+        unindexed: list[tuple[float, str]] = []
+        modified: list[tuple[float, str]] = []
         if root:
             for full, rel in _collect_source_files(root, project_roots):
                 norm = _norm_path(full)
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    # Unreadable stat: never crash freshness reporting.
+                    mtime = 0.0
                 if norm not in file_updated:
-                    unindexed.append(rel)
-                else:
-                    try:
-                        mtime = os.path.getmtime(full)
-                    except OSError:
-                        continue
-                    if mtime > file_updated[norm] + 3.0:
-                        modified.append(rel)
+                    unindexed.append((mtime, rel))
+                elif mtime > file_updated[norm] + 3.0:
+                    modified.append((mtime, rel))
+
+        def _newest_first(items: list[tuple[float, str]]) -> list[str]:
+            return [rel for _mtime, rel in sorted(items, key=lambda i: (-i[0], i[1]))]
+
+        unindexed_paths = _newest_first(unindexed)
+        modified_paths = _newest_first(modified)
+        pending_paths: list[str] = []
+        for rel in _newest_first(unindexed + modified):
+            if rel not in pending_paths:
+                pending_paths.append(rel)
 
         result = {
             "workspace": ws,
             "root": root,
             "project_roots": project_labels,
             "indexed_files": len(file_updated),
-            "unindexed_files": sorted(unindexed)[:50],
-            "modified_files": sorted(modified)[:50],
+            "unindexed_files": unindexed_paths[:50],
+            "modified_files": modified_paths[:50],
+            "pending_files": pending_paths[:50],
             "unindexed_count": len(unindexed),
             "modified_count": len(modified),
             "pending_count": len(unindexed) + len(modified),
@@ -420,6 +435,7 @@ async def _index_freshness(
             "indexed_files": 0,
             "unindexed_files": [],
             "modified_files": [],
+            "pending_files": [],
             "unindexed_count": 0,
             "modified_count": 0,
             "pending_count": 0,
@@ -439,11 +455,11 @@ def _stale_warning(fresh: dict[str, Any]) -> str:
     """Concise agent-facing warning when the index is stale or mid-rescan."""
     unindexed = list(fresh.get("unindexed_files") or [])
     modified = list(fresh.get("modified_files") or [])
-    pending = unindexed + modified
+    pending = list(fresh.get("pending_files") or (unindexed + modified))
     pending_count = int(fresh.get("pending_count") or len(pending))
     rescan = "yes" if fresh.get("rescan_in_progress") else "no"
     if pending_count:
-        shown = pending[:8]
+        shown = pending[:10]
         names = ", ".join(shown)
         if pending_count > len(shown):
             names += f", ... (+{pending_count - len(shown)} more)"
@@ -518,20 +534,24 @@ def _enrich_query_entities(
         lines = _read_file_lines_cached(path, file_lines)
         if not lines:
             continue
-        start = max(1, sl)
-        end = min(max(el, sl), start + 24, len(lines))
-        if start > len(lines) or end < start:
+        # Show a little context around the entity: 2 lines before and at least
+        # 8 lines after, bounded by the file and a total window of 32 lines.
+        ctx_start = max(1, sl - 2)
+        ctx_end = min(len(lines), max(el, sl) + 8, sl + 32)
+        if ctx_start > len(lines) or ctx_end < ctx_start:
             continue
         excerpt_lines: list[str] = []
         total_chars = 0
-        for lineno in range(start, end + 1):
+        for lineno in range(ctx_start, ctx_end + 1):
             line = f"{lineno}: {lines[lineno - 1].rstrip()}"
-            if excerpt_lines and total_chars + len(line) + 1 > 1500:
+            if excerpt_lines and total_chars + len(line) + 1 > 2200:
                 break
             excerpt_lines.append(line)
             total_chars += len(line) + 1
         if excerpt_lines:
             ent["source_excerpt"] = "\n".join(excerpt_lines)
+            ent["excerpt_start_line"] = ctx_start
+            ent["excerpt_end_line"] = ctx_start + len(excerpt_lines) - 1
 
 
 @mcp_server.tool(name="set_workspace")
@@ -1039,9 +1059,344 @@ async def _query_callers(
     return data
 
 
+# --- Hybrid lexical ranking and filters for query_codebase -------------------
+
+# Bare identifiers that carry little meaning on their own; demoted unless the
+# user's query explicitly asks for that word.
+_GENERIC_ENTITY_NAMES = frozenset(
+    {
+        "name", "names", "value", "values", "id", "ids", "slots", "slot",
+        "data", "item", "items", "type", "types", "key", "keys", "index",
+        "count", "size", "state", "status", "result", "results", "args", "arg",
+        "x", "y", "z", "w", "row", "col", "path", "file", "text", "label",
+        "desc", "description", "flags", "enabled", "active", "visible",
+        "color", "colour", "time", "speed", "pos", "position", "min", "max",
+        "width", "height", "len", "length", "info", "config", "options",
+        "list", "map", "set", "node", "root", "parent", "child", "children",
+        "source", "target", "src", "dst", "current", "total", "next", "prev",
+        "self", "this", "other",
+    }
+)
+
+# Common English/query filler words ignored when matching query terms.
+_QUERY_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "from",
+        "with", "and", "or", "not", "is", "are", "was", "were", "be", "been",
+        "do", "does", "did", "how", "what", "where", "when", "which", "who",
+        "why", "can", "could", "should", "would", "will", "find", "show",
+        "list", "get", "code", "use", "used", "uses", "into", "about", "all",
+        "any", "this", "that", "these", "those", "it", "its",
+    }
+)
+
+_QUERY_TOKEN_RE = re.compile(r"[a-z_][a-z0-9_./]*|\d+")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"[a-z0-9][A-Z]")
+
+_LEXICAL_WEIGHT_EXACT = 2.0
+_LEXICAL_WEIGHT = 0.8
+_LEXICAL_STRONG_THRESHOLD = 2.5
+_LEXICAL_MAX_ADDED = 100
+
+# Metadata-only entity types that match by filename/path but are not real
+# code symbols; penalized/deprioritized unless the query names the type.
+_SYNTHETIC_ENTITY_TYPES = frozenset({"CHANGELOG", "EXPORTS", "COVERAGE", "IMPORT"})
+_SYNTHETIC_PENALTY = 5.0
+
+
+def _query_terms(query: str) -> list[str]:
+    """Lowercased query terms, dropping common English/query filler words."""
+    terms: list[str] = []
+    for match in _QUERY_TOKEN_RE.findall((query or "").lower()):
+        term = match.strip("._/")
+        if not term or term in _QUERY_STOPWORDS or term in terms:
+            continue
+        terms.append(term)
+    return terms
+
+
+def _is_exact_identifier_query(query: str) -> bool:
+    """True for a single identifier-like token (foo_bar, A.B, FooBar, ALLCAPS)."""
+    q = (query or "").strip()
+    if not q or any(ch.isspace() for ch in q):
+        return False
+    if any(ch in q for ch in "_./"):
+        return True
+    if _CAMEL_BOUNDARY_RE.search(q):
+        return True
+    return len(q) >= 3 and q.isupper() and any(ch.isalpha() for ch in q)
+
+
+def _identifier_parts(text: str) -> list[str]:
+    """Lowercase comparison parts from an identifier (_, ., /, camelCase)."""
+    parts: list[str] = []
+    for chunk in re.split(r"[^A-Za-z0-9]+", text or ""):
+        for part in _CAMEL_SPLIT_RE.split(chunk):
+            if part:
+                parts.append(part.lower())
+    return parts
+
+
+def _bare_entity_name(name: str) -> str:
+    """Last segment of an entity name/id (after '.', '/', or synthetic ':')."""
+    text = str(name or "").strip()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    for sep in ("/", "."):
+        if sep in text:
+            text = text.rsplit(sep, 1)[-1]
+    return text.strip().lower()
+
+
+def _lexical_score(
+    query: str, name: str, file_path: str = "", description: str = ""
+) -> float:
+    """Lexical match score between the query and an entity's textual fields."""
+    q = (query or "").strip().lower()
+    if not q:
+        return 0.0
+    name_l = str(name or "").lower()
+    bare = _bare_entity_name(name)
+    path_l = str(file_path or "").replace("\\", "/").lower()
+    desc_l = str(description or "").lower()
+    score = 0.0
+    if q == name_l or q == bare:
+        score += 12.0
+    if q in name_l:
+        score += 6.0
+    if path_l and q in path_l:
+        score += 4.0
+    if desc_l and q in desc_l:
+        score += 1.0
+    terms = _query_terms(query)
+    parts = set(_identifier_parts(name))
+    for term in terms:
+        if term == name_l or term == bare:
+            score += 6.0
+        if term in parts:
+            score += 3.0
+        if term in name_l:
+            score += 2.5
+        if path_l and term in path_l:
+            score += 1.5
+        if desc_l and term in desc_l:
+            score += 0.4
+    if bare in _GENERIC_ENTITY_NAMES and bare not in terms:
+        score -= 4.0
+    return score
+
+
+def _entity_names(ent: dict[str, Any]) -> set[str]:
+    """Every identifier a payload entity can be referenced by."""
+    return {
+        str(ent.get(key))
+        for key in ("entity_name", "name", "id")
+        if ent.get(key)
+    }
+
+
+def _entity_props(
+    ent: dict[str, Any], nodes_by_name: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Graph node properties for a payload entity when the graph knows it."""
+    name = ent.get("entity_name") or ent.get("name") or ent.get("id") or ""
+    node = nodes_by_name.get(str(name)) if name else None
+    if node is None:
+        return {}
+    return node.get("properties") or {}
+
+
+def _entity_type_upper(
+    ent: dict[str, Any], props: dict[str, Any]
+) -> str:
+    """Entity type from the payload or graph node props, uppercased."""
+    return str(
+        ent.get("entity_type")
+        or ent.get("type")
+        or props.get("entity_type")
+        or ""
+    ).strip().upper()
+
+
+def _filter_values(entity_type: str) -> set[str]:
+    """Parse the comma-separated `entity_type` filter into lowercase values."""
+    return {
+        part.strip().lower()
+        for part in (entity_type or "").split(",")
+        if part.strip()
+    }
+
+
+def _passes_filters(
+    ent: dict[str, Any],
+    props: dict[str, Any],
+    type_filters: set[str],
+    path_filter: str,
+) -> bool:
+    """True when an entity matches the optional type and path filters."""
+    if type_filters:
+        etype = str(
+            ent.get("entity_type")
+            or ent.get("type")
+            or props.get("entity_type")
+            or ""
+        ).strip().lower()
+        if etype not in type_filters:
+            return False
+    pattern = str(path_filter or "").strip().replace("\\", "/").lower()
+    if pattern:
+        path = str(ent.get("file_path") or props.get("file_path") or "")
+        path_norm = path.replace("\\", "/").lower()
+        if not path_norm:
+            return False
+        if any(ch in pattern for ch in "*?["):
+            if not fnmatch.fnmatchcase(path_norm, pattern):
+                return False
+        elif pattern not in path_norm:
+            return False
+    return True
+
+
+def _apply_entity_filters(
+    entities: list[Any],
+    nodes_by_name: dict[str, dict[str, Any]],
+    entity_type: str,
+    path_filter: str,
+) -> list[Any]:
+    """Filter payload entities by type/path without ranking (graph unreachable)."""
+    type_filters = _filter_values(entity_type)
+    if not type_filters and not str(path_filter or "").strip():
+        return entities
+    kept: list[Any] = []
+    for ent in entities:
+        if not isinstance(ent, dict):
+            kept.append(ent)
+            continue
+        props = _entity_props(ent, nodes_by_name)
+        if _passes_filters(ent, props, type_filters, path_filter):
+            kept.append(ent)
+    return kept
+
+
+def _node_candidate_entity(node: dict[str, Any]) -> dict[str, Any]:
+    """Payload-like entity dict built from a graph node."""
+    props = node.get("properties") or {}
+    return {
+        "entity_name": _node_name(node),
+        "entity_type": props.get("entity_type") or "",
+        "description": props.get("description") or "",
+        "source_id": props.get("source_id") or "",
+        "file_path": props.get("file_path") or node.get("file_path") or "",
+    }
+
+
+def _rank_and_filter_entities(
+    query: str,
+    entities: list[Any],
+    graph_nodes: list[dict[str, Any]],
+    nodes_by_name: dict[str, dict[str, Any]],
+    entity_type: str = "",
+    path_filter: str = "",
+) -> list[Any]:
+    """Hybrid semantic+lexical sort with strong graph-only candidate recovery.
+
+    Payload entities keep a semantic base score from their vector rank and are
+    never dropped except by explicit filters. Graph-only nodes with a strong
+    name/path lexical match are added (capped) so exact identifiers are found
+    even when vector search missed them.
+    """
+    type_filters = _filter_values(entity_type)
+    raw_count = max(len(entities), 1)
+    weight = _LEXICAL_WEIGHT_EXACT if _is_exact_identifier_query(query) else _LEXICAL_WEIGHT
+    query_terms = set(_query_terms(query))
+
+    existing_names: set[str] = set()
+    for ent in entities:
+        if isinstance(ent, dict):
+            existing_names.update(n.lower() for n in _entity_names(ent))
+
+    # (combined_score, original_index, lower_name, entity)
+    records: list[tuple[float, int, str, Any]] = []
+    for idx, ent in enumerate(entities):
+        base = 1.0 - (idx / raw_count) * 0.8
+        if not isinstance(ent, dict):
+            records.append((base, idx, "", ent))
+            continue
+        props = _entity_props(ent, nodes_by_name)
+        if not _passes_filters(ent, props, type_filters, path_filter):
+            continue
+        name = str(ent.get("entity_name") or ent.get("name") or ent.get("id") or "")
+        etype = _entity_type_upper(ent, props)
+        if etype in _SYNTHETIC_ENTITY_TYPES and etype.lower() not in query_terms:
+            # Keep synthetic metadata entities in results, but ignore their
+            # filename-heavy lexical matches so real symbols always rank above
+            # them unless the user explicitly asked for that metadata type.
+            score = base - _SYNTHETIC_PENALTY
+        else:
+            file_path = str(ent.get("file_path") or props.get("file_path") or "")
+            description = str(
+                ent.get("description") or props.get("description") or ""
+            )
+            lexical = _lexical_score(query, name, file_path, description)
+            score = base + weight * lexical
+        records.append((score, idx, name.lower(), ent))
+
+    added: list[tuple[float, dict[str, Any]]] = []
+    for node in graph_nodes:
+        if not isinstance(node, dict):
+            continue
+        candidate = _node_candidate_entity(node)
+        name = str(candidate.get("entity_name") or "")
+        if not name or name.lower() in existing_names:
+            continue
+        props = node.get("properties") or {}
+        if not _passes_filters(candidate, props, type_filters, path_filter):
+            continue
+        etype = _entity_type_upper(candidate, props)
+        if etype in _SYNTHETIC_ENTITY_TYPES and etype.lower() not in query_terms:
+            # Never recover synthetic metadata as a graph-only candidate.
+            continue
+        file_path = candidate.get("file_path", "")
+        description = candidate.get("description", "")
+        lexical = _lexical_score(query, name, file_path, description)
+        # Description-only matches must not pull in unrelated graph nodes.
+        name_path_score = _lexical_score(query, name, file_path, "")
+        threshold = (
+            1.0 if str(path_filter or "").strip() else _LEXICAL_STRONG_THRESHOLD
+        )
+        if name_path_score < threshold or lexical < threshold:
+            continue
+        existing_names.add(name.lower())
+        added.append((lexical, candidate))
+
+    added.sort(
+        key=lambda item: (-item[0], str(item[1].get("entity_name", "")).lower())
+    )
+    for offset, (lexical, candidate) in enumerate(added[:_LEXICAL_MAX_ADDED]):
+        records.append(
+            (
+                weight * lexical,
+                len(entities) + offset,
+                str(candidate.get("entity_name", "")).lower(),
+                candidate,
+            )
+        )
+
+    records.sort(key=lambda rec: (-rec[0], rec[1], rec[2]))
+    return [rec[3] for rec in records]
+
+
 @mcp_server.tool(name="query_codebase")
-async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 100) -> dict:
-    """Semantic vector search over the codebase — no LLM involved: the query is embedded with the configured embedding model and matched against entity/relationship vector stores. Returns matching entities (with `file_path`, `start_line`/`end_line` and a `source_excerpt` from the current file when known) and relationships filtered to edges between the returned entities; freshness info (files not yet indexed / modified since indexing and whether a rescan is in progress) is attached with a `warning` when stale. Caller-intent queries ("who calls X", "callers of X", "who references X") bypass vector search and answer directly from the graph's incoming `calls` edges. Note: text-chunk hits only exist for prose documents ingested via LLM ingestion — indexed source files live in the graph, not the chunk store; use get_source(entity_name) for exact code lines. See `coderag --agent-help`.
+async def query_data(
+    ctx: Context,
+    query: str,
+    page: int = 1,
+    per_page: int = 100,
+    path_filter: str = "",
+    entity_type: str = "",
+) -> dict:
+    """Semantic vector search over the codebase — no LLM involved: the query is embedded with the configured embedding model and matched against entity/relationship vector stores, then hybrid lexical reranked (exact identifiers boosted, generic names like `name`/`value` demoted unless queried; exact graph identifiers are recovered even when vector search missed them). Returns matching entities (with `file_path`, `start_line`/`end_line`, expanded `source_excerpt` context around the symbol and `excerpt_start_line`/`excerpt_end_line` when known) and relationships filtered to edges between the returned entities; optional `path_filter` (substring, or glob when it contains `*?[`) and `entity_type` (comma-separated, case-insensitive) filter entities before pagination; ranking/filters are reported in `metadata`. Freshness info (files not yet indexed / modified since indexing and whether a rescan is in progress) is attached with a `warning` when stale. Caller-intent queries ("who calls X", "callers of X", "who references X") bypass vector search and answer directly from the graph's incoming `calls` edges. Note: text-chunk hits only exist for prose documents ingested via LLM ingestion — indexed source files live in the graph, not the chunk store; use get_source(entity_name) for exact code lines. See `coderag --agent-help`.
 
     Pagination: ``page`` (1-based, default 1) and ``per_page`` (default 100,
     max 1000) bound all four result lists.  The ``pagination`` metadata
@@ -1068,6 +1423,18 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
         if not isinstance(inner, dict):
             inner = {}
 
+        applied_filters: dict[str, str] = {}
+        if str(entity_type or "").strip():
+            applied_filters["entity_type"] = str(entity_type).strip()
+        if str(path_filter or "").strip():
+            applied_filters["path_filter"] = str(path_filter).strip()
+        if applied_filters:
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                data["metadata"] = metadata
+            metadata["filters"] = applied_filters
+
         ws = _session_workspace(ctx)
         root = _workspace_root(ws)
         graph = None
@@ -1076,8 +1443,9 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
         except Exception:
             graph = None
 
-        # Build a name -> graph node lookup for spans and file paths.
+        # Build a name -> graph node lookup for spans, file paths and filters.
         nodes_by_name: dict[str, dict[str, Any]] = {}
+        graph_node_list: list[dict[str, Any]] = []
         if graph is not None:
             graph_nodes = getattr(graph, "nodes", None)
             if graph_nodes is None and isinstance(graph, dict):
@@ -1085,6 +1453,7 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
             for node in graph_nodes or []:
                 if not isinstance(node, dict):
                     continue
+                graph_node_list.append(node)
                 props = node.get("properties") or {}
                 for key in (
                     node.get("id"),
@@ -1095,19 +1464,47 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
                     if key and str(key) not in nodes_by_name:
                         nodes_by_name[str(key)] = node
 
-        # Only filter/enrich when the graph is reachable; otherwise return the
-        # raw query payload rather than guessing which relationships are noise.
-        if graph is not None:
-            entities_raw = inner.get("entities")
+        entities_raw = inner.get("entities")
+        entities_filtered = False
+        if graph is not None and isinstance(entities_raw, list):
+            # Hybrid ranking: payload order supplies the semantic base score,
+            # lexical matches rerank, and strong graph-only matches are added.
+            entities = _rank_and_filter_entities(
+                query,
+                entities_raw,
+                graph_node_list,
+                nodes_by_name,
+                entity_type=entity_type,
+                path_filter=path_filter,
+            )
+            inner["entities"] = entities
+            entities_raw = entities
+            entities_filtered = True
+            metadata = data.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+                data["metadata"] = metadata
+            metadata["ranking"] = "lexical-boosted"
+        elif isinstance(entities_raw, list) and (
+            _filter_values(entity_type) or str(path_filter or "").strip()
+        ):
+            entities = _apply_entity_filters(
+                entities_raw, nodes_by_name, entity_type, path_filter
+            )
+            inner["entities"] = entities
+            entities_raw = entities
+            entities_filtered = True
+
+        # Only filter relationships when the graph is reachable (or explicit
+        # filters narrowed the entity set); otherwise return the raw query
+        # payload rather than guessing which relationships are noise.
+        if graph is not None or entities_filtered:
             if isinstance(entities_raw, list):
                 returned_names: set[str] = set()
                 for ent in entities_raw:
                     if not isinstance(ent, dict):
                         continue
-                    for key in ("entity_name", "name", "id"):
-                        val = ent.get(key)
-                        if val:
-                            returned_names.add(str(val))
+                    returned_names.update(_entity_names(ent))
                 relationships_raw = inner.get("relationships")
                 if isinstance(relationships_raw, list):
                     filtered_rels = []
@@ -1160,6 +1557,333 @@ async def query_data(ctx: Context, query: str, page: int = 1, per_page: int = 10
         return _error("query_data", e)
     except Exception as e:
         return _error("query_data", e)
+
+
+_TRACE_DIRECTIONS = {
+    "callers": "callers",
+    "caller": "callers",
+    "incoming": "callers",
+    "up": "callers",
+    "reverse": "callers",
+    "callees": "callees",
+    "callee": "callees",
+    "outgoing": "callees",
+    "down": "callees",
+    "forward": "callees",
+    "both": "both",
+    "all": "both",
+}
+
+
+def _trace_edge_matches(edge: dict[str, Any], relation_type: str) -> bool:
+    """True when an edge matches the trace_calls relation type filter."""
+    wanted = str(relation_type or "").strip().lower()
+    if wanted in ("", "calls", "call"):
+        return _is_call_edge(edge)
+    if wanted in ("any", "*"):
+        return True
+    props = edge.get("properties") or {}
+    haystack = " ".join(
+        str(value)
+        for value in (
+            props.get("keywords"),
+            props.get("description"),
+            edge.get("keywords"),
+            edge.get("description"),
+        )
+        if value
+    ).lower()
+    return wanted in haystack
+
+
+def _trace_node_key(node: dict[str, Any]) -> str:
+    """Canonical lowercase key for a graph node (id preferred, else name)."""
+    return str(node.get("id") or _node_name(node) or "").lower()
+
+
+def _trace_entity(node: dict[str, Any], hop: int, direction: str) -> dict[str, Any]:
+    """Neighbor entity dict for trace_calls, mirroring _collect_callers."""
+    props = node.get("properties") or {}
+    return {
+        "entity_name": str(node.get("id") or _node_name(node) or ""),
+        "entity_type": props.get("entity_type", ""),
+        "description": props.get("description", ""),
+        "source_id": props.get("source_id", ""),
+        "file_path": props.get("file_path") or node.get("file_path", ""),
+        "created_at": props.get("updated_at") or props.get("created_at") or "",
+        "start_line": props.get("start_line", 0),
+        "end_line": props.get("end_line", 0),
+        "hop": hop,
+        "direction": direction,
+    }
+
+
+@mcp_server.tool(name="trace_calls")
+async def trace_calls(
+    ctx: Context,
+    entity_name: str,
+    direction: str = "both",
+    depth: int = 2,
+    relation_type: str = "calls",
+    path_filter: str = "",
+    entity_type: str = "",
+    page: int = 1,
+    per_page: int = 100,
+) -> dict:
+    """Traverse call edges from a symbol: `direction` is "callers" (incoming calls), "callees" (outgoing calls), or "both" (default), up to `depth` hops (default 2, clamped 1..5). `relation_type` defaults to "calls" (use "any"/"*" for all edge types, or a keyword substring like "contains"). Optional `path_filter` (normalized substring, or glob when it contains `*?[`) and `entity_type` (comma-separated, case-insensitive) filter returned neighbor symbols. Entities include `hop`, `direction`, `file_path`, spans and source excerpts; results are paginated via page/per_page (default 100, max 1000), with freshness and a stale-index `warning` attached. Related tools: query_codebase (caller-intent shortcut) and node_details (inspect a symbol's details/neighbors). See `coderag --agent-help`."""
+    norm_dir = _TRACE_DIRECTIONS.get(str(direction or "").strip().lower())
+    if norm_dir is None:
+        return _error(
+            "trace_calls",
+            ValueError(
+                f"invalid direction '{direction}'; use callers, callees, or both"
+            ),
+        )
+    try:
+        depth = max(1, min(int(depth), 5))
+    except (TypeError, ValueError):
+        depth = 2
+    try:
+        page, per_page = normalize_page_args(page, per_page)
+    except ValueError as exc:
+        return _error("trace_calls", exc)
+
+    client = _client_for(ctx)
+    try:
+        ws = _session_workspace(ctx)
+        graph = await _cached_graph(client, ws)
+        nodes = _caller_graph_nodes(graph)
+        edges = _caller_graph_edges(graph)
+        root = _workspace_root(ws)
+
+        nodes_by_name: dict[str, dict[str, Any]] = {}
+        nodes_by_key: dict[str, dict[str, Any]] = {}
+        for node in nodes:
+            for key in _node_lookup_keys(node):
+                nodes_by_name.setdefault(str(key), node)
+                nodes_by_key.setdefault(str(key).lower(), node)
+
+        metadata: dict[str, Any] = {
+            "query_mode": "trace_calls",
+            "target": entity_name,
+            "direction": norm_dir,
+            "depth": depth,
+            "relation_type": relation_type,
+            "caller_count": 0,
+            "callee_count": 0,
+            "total_entities": 0,
+            "total_relationships": 0,
+        }
+        applied_filters: dict[str, str] = {}
+        if str(entity_type or "").strip():
+            applied_filters["entity_type"] = str(entity_type).strip()
+        if str(path_filter or "").strip():
+            applied_filters["path_filter"] = str(path_filter).strip()
+        if applied_filters:
+            metadata["filters"] = applied_filters
+
+        entities_all: list[dict[str, Any]] = []
+        relationships_all: list[dict[str, Any]] = []
+        target_node = _resolve_caller_target(nodes, entity_name)
+        if target_node is None:
+            metadata["note"] = (
+                f"Entity '{entity_name}' not found in the graph; the index may "
+                "be stale (see freshness)."
+            )
+        else:
+            # Traversal entries: (neighbor_node, raw_src, raw_tgt, edge).
+            incoming: dict[
+                str, list[tuple[dict[str, Any], str, str, dict[str, Any]]]
+            ] = {}
+            outgoing: dict[
+                str, list[tuple[dict[str, Any], str, str, dict[str, Any]]]
+            ] = {}
+            for edge in edges:
+                if not _trace_edge_matches(edge, relation_type):
+                    continue
+                src_raw, tgt_raw = edge_endpoints(edge)
+                src_node = nodes_by_key.get(str(src_raw).lower())
+                tgt_node = nodes_by_key.get(str(tgt_raw).lower())
+                if src_node is None or tgt_node is None:
+                    continue
+                incoming.setdefault(_trace_node_key(tgt_node), []).append(
+                    (src_node, str(src_raw), str(tgt_raw), edge)
+                )
+                outgoing.setdefault(_trace_node_key(src_node), []).append(
+                    (tgt_node, str(src_raw), str(tgt_raw), edge)
+                )
+
+            target_key = _trace_node_key(target_node)
+
+            def _traverse_branch(
+                direction_tag: str,
+                adjacency: dict[
+                    str, list[tuple[dict[str, Any], str, str, dict[str, Any]]]
+                ],
+            ) -> tuple[
+                list[tuple[int, str, dict[str, Any]]],
+                list[tuple[dict[str, Any], str]],
+            ]:
+                """Single-direction BFS from the target through `adjacency`.
+
+                Callers use only incoming edges and callees only outgoing edges,
+                so the two branches never mix when direction is "both".
+                """
+                visited: set[str] = {
+                    str(key).lower() for key in _node_lookup_keys(target_node)
+                }
+                visited.add(target_key)
+                frontier: list[tuple[str, dict[str, Any]]] = [
+                    (target_key, target_node)
+                ]
+                branch_neighbors: list[tuple[int, str, dict[str, Any]]] = []
+                branch_rels: list[tuple[dict[str, Any], str]] = []
+                branch_seen: set[tuple[str, str, str]] = set()
+                for hop in range(1, depth + 1):
+                    if not frontier:
+                        break
+                    next_frontier: list[tuple[str, dict[str, Any]]] = []
+                    for cur_key, _cur_node in frontier:
+                        for entry in adjacency.get(cur_key, []):
+                            neighbor_node, src_raw, tgt_raw, edge = entry
+                            neighbor_key = _trace_node_key(neighbor_node)
+                            edge_props = edge.get("properties") or {}
+                            keywords = edge_props.get("keywords") or edge.get(
+                                "keywords", ""
+                            )
+                            rel = {
+                                "src_id": src_raw,
+                                "tgt_id": tgt_raw,
+                                "description": edge_props.get("description")
+                                or edge.get("description", ""),
+                                "keywords": keywords,
+                                "weight": edge_props.get(
+                                    "weight", edge.get("weight", 0)
+                                ),
+                                "source_id": edge_props.get("source_id")
+                                or edge.get("source_id", ""),
+                                "file_path": edge_props.get("file_path")
+                                or edge.get("file_path", ""),
+                                "hop": hop,
+                                "direction": direction_tag,
+                            }
+                            rel_key = (src_raw, tgt_raw, str(keywords))
+                            if rel_key not in branch_seen:
+                                branch_seen.add(rel_key)
+                                branch_rels.append((rel, neighbor_key))
+                            if neighbor_key in visited:
+                                continue
+                            visited.add(neighbor_key)
+                            visited.update(
+                                str(key).lower()
+                                for key in _node_lookup_keys(neighbor_node)
+                            )
+                            branch_neighbors.append(
+                                (hop, direction_tag, neighbor_node)
+                            )
+                            next_frontier.append((neighbor_key, neighbor_node))
+                    frontier = next_frontier
+                return branch_neighbors, branch_rels
+
+            branches: list[
+                tuple[
+                    str,
+                    dict[
+                        str,
+                        list[tuple[dict[str, Any], str, str, dict[str, Any]]],
+                    ],
+                ]
+            ] = []
+            if norm_dir in ("callers", "both"):
+                branches.append(("caller", incoming))
+            if norm_dir in ("callees", "both"):
+                branches.append(("callee", outgoing))
+
+            # Union the directional branches; an entity found by both keeps
+            # its lower hop (caller branch wins ties).
+            neighbor_by_key: dict[str, tuple[int, str, dict[str, Any]]] = {}
+            rel_records: list[tuple[dict[str, Any], str]] = []
+            rel_seen: set[tuple[str, str, str]] = set()
+            for direction_tag, adjacency in branches:
+                branch_neighbors, branch_rels = _traverse_branch(
+                    direction_tag, adjacency
+                )
+                for rel, neighbor_key in branch_rels:
+                    rel_key = (
+                        rel["src_id"],
+                        rel["tgt_id"],
+                        str(rel["keywords"]),
+                    )
+                    if rel_key not in rel_seen:
+                        rel_seen.add(rel_key)
+                        rel_records.append((rel, neighbor_key))
+                for hop, dir_tag, node in branch_neighbors:
+                    node_key = _trace_node_key(node)
+                    existing = neighbor_by_key.get(node_key)
+                    if existing is None or hop < existing[0] or (
+                        hop == existing[0]
+                        and dir_tag == "caller"
+                        and existing[1] != "caller"
+                    ):
+                        neighbor_by_key[node_key] = (hop, dir_tag, node)
+            neighbors = list(neighbor_by_key.values())
+
+            type_filters = _filter_values(entity_type)
+            kept: list[tuple[int, str, dict[str, Any], str]] = []
+            for hop, direction_tag, node in neighbors:
+                candidate = _trace_entity(node, hop, direction_tag)
+                props = node.get("properties") or {}
+                if not _passes_filters(candidate, props, type_filters, path_filter):
+                    continue
+                kept.append((hop, direction_tag, candidate, _trace_node_key(node)))
+            kept.sort(
+                key=lambda item: (
+                    item[0],
+                    item[1],
+                    str(item[2].get("entity_name", "")).lower(),
+                )
+            )
+            entities_all = [item[2] for item in kept]
+            kept_keys = {item[3] for item in kept}
+            for rel, neighbor_key in rel_records:
+                if neighbor_key in kept_keys:
+                    relationships_all.append(rel)
+
+        metadata["caller_count"] = sum(
+            1 for ent in entities_all if ent.get("direction") == "caller"
+        )
+        metadata["callee_count"] = sum(
+            1 for ent in entities_all if ent.get("direction") == "callee"
+        )
+        metadata["total_entities"] = len(entities_all)
+        metadata["total_relationships"] = len(relationships_all)
+
+        page_entities, pagination = paginate(entities_all, page, per_page)
+        rel_start = (page - 1) * per_page
+        page_rels = relationships_all[rel_start : rel_start + per_page]
+        _enrich_query_entities(page_entities, nodes_by_name, root)
+
+        fresh = await _index_freshness(client, ws, graph=graph)
+        result: dict[str, Any] = {
+            "status": "success",
+            "message": "Query processed successfully",
+            "data": {
+                "entities": page_entities,
+                "relationships": page_rels,
+                "chunks": [],
+                "references": [],
+            },
+            "metadata": metadata,
+            "pagination": pagination,
+            "freshness": fresh,
+        }
+        if fresh.get("stale") or fresh.get("rescan_in_progress"):
+            result["warning"] = _stale_warning(fresh)
+        return result
+    except LightRAGError as e:
+        return _error("trace_calls", e)
+    except Exception as e:
+        return _error("trace_calls", e)
 
 
 @mcp_server.tool(name="index_coverage")

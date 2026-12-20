@@ -224,6 +224,86 @@ async def test_index_freshness_flags_modified_since_indexing(tmp_path, monkeypat
     assert fresh["rescan_in_progress"] is False
 
 
+@pytest.mark.asyncio
+async def test_index_freshness_orders_pending_newest_first(tmp_path, monkeypatch):
+    root = tmp_path / "ws"
+    src = root / "src"
+    src.mkdir(parents=True)
+    base_mtime = 1_700_000_000.0
+    unindexed_names = [f"u{i:02d}.zig" for i in range(6)]
+    modified_names = [f"m{i:02d}.zig" for i in range(6)]
+    # Alphabetically last, but edited most recently: it must come first.
+    newest_name = "zzz_newest.zig"
+    all_names = unindexed_names + modified_names + [newest_name]
+    for idx, name in enumerate(all_names):
+        path = src / name
+        path.write_text(f"pub fn f{idx}() void {{}}\n", encoding="utf-8")
+        mtime = base_mtime + idx * 10
+        os.utime(path, (mtime, mtime))
+
+    nodes = [
+        {
+            "id": name,
+            "properties": {
+                "entity_type": "FUNCTION",
+                "entity_name": name,
+                "file_path": str(src / name),
+                # Older than every file mtime, so all modified_* are pending.
+                "updated_at": int(base_mtime) - 100,
+            },
+        }
+        for name in modified_names
+    ]
+    graph = GraphResponse(nodes=nodes, edges=[])
+    workspace = "ws-newest-first"
+    _write_registry(monkeypatch, tmp_path, workspace, root)
+    client = FakeClient(
+        base_url="http://fake-newest-first", graph=graph, status={"state": "idle"}
+    )
+
+    fresh = await server_module._index_freshness(client, workspace)
+
+    assert fresh["pending_count"] == 13
+    assert fresh["unindexed_files"] == [
+        "src/zzz_newest.zig",
+        "src/u05.zig",
+        "src/u04.zig",
+        "src/u03.zig",
+        "src/u02.zig",
+        "src/u01.zig",
+        "src/u00.zig",
+    ]
+    assert fresh["modified_files"] == [
+        "src/m05.zig",
+        "src/m04.zig",
+        "src/m03.zig",
+        "src/m02.zig",
+        "src/m01.zig",
+        "src/m00.zig",
+    ]
+    assert fresh["pending_files"] == [
+        "src/zzz_newest.zig",
+        "src/m05.zig",
+        "src/m04.zig",
+        "src/m03.zig",
+        "src/m02.zig",
+        "src/m01.zig",
+        "src/m00.zig",
+        "src/u05.zig",
+        "src/u04.zig",
+        "src/u03.zig",
+        "src/u02.zig",
+        "src/u01.zig",
+        "src/u00.zig",
+    ]
+
+    warning = server_module._stale_warning(fresh)
+    assert "src/zzz_newest.zig" in warning
+    assert "13 file(s)" in warning
+    assert "rescan in progress: no" in warning
+    assert "+3 more" in warning
+
+
 def _exports_marker_workspace(tmp_path, mtime_marker):
     """Project root with build.zig and src/a.zig; EXPORTS node carries the marker."""
     root = tmp_path / "ws"
@@ -406,6 +486,79 @@ async def test_query_codebase_enriches_entities_filters_relationships(
     assert result["freshness"]["rescan_in_progress"] is False
     assert result["freshness"]["scan_state"] == "idle"
     assert "warning" not in result
+
+
+def test_enrich_query_entities_context_for_single_line_entity(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    path = src / "config.zig"
+    raw = [f"// line {i}" for i in range(1, 61)]
+    raw[29] = "const max_health: u32 = 100;"  # line 30
+    path.write_text("\n".join(raw) + "\n", encoding="utf-8")
+
+    entities = [
+        {"entity_name": "max_health", "entity_type": "CONST"},
+    ]
+    nodes = {
+        "max_health": {
+            "properties": {
+                "entity_type": "CONST",
+                "file_path": str(path),
+                "start_line": 30,
+                "end_line": 30,
+            }
+        }
+    }
+
+    server_module._enrich_query_entities(entities, nodes, str(tmp_path))
+
+    ent = entities[0]
+    excerpt_lines = ent["source_excerpt"].split("\n")
+    assert ent["excerpt_start_line"] == 28
+    assert ent["excerpt_end_line"] == 38
+    assert excerpt_lines[0] == "28: // line 28"
+    assert "29: // line 29" in excerpt_lines
+    assert "30: const max_health: u32 = 100;" in excerpt_lines
+    assert "31: // line 31" in excerpt_lines
+    assert excerpt_lines[-1] == "38: // line 38"
+
+
+def test_enrich_query_entities_excerpt_respects_char_cap(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    path = src / "long.zig"
+    raw = [f"line {i:02d} " + "x" * 200 for i in range(1, 40)]
+    path.write_text("\n".join(raw) + "\n", encoding="utf-8")
+
+    entities = [
+        {"entity_name": "long_const", "entity_type": "CONST"},
+    ]
+    nodes = {
+        "long_const": {
+            "properties": {
+                "entity_type": "CONST",
+                "file_path": str(path),
+                "start_line": 10,
+                "end_line": 10,
+            }
+        }
+    }
+
+    server_module._enrich_query_entities(entities, nodes, str(tmp_path))
+
+    ent = entities[0]
+    excerpt = ent["source_excerpt"]
+    excerpt_lines = excerpt.split("\n")
+    assert ent["excerpt_start_line"] == 8
+    assert len(excerpt) <= 2200
+    # The full 8..18 window would exceed the cap, so it must be truncated.
+    assert ent["excerpt_end_line"] < 18
+    assert ent["excerpt_end_line"] == ent["excerpt_start_line"] + len(excerpt_lines) - 1
+    # Every excerpt line number must match the actual file line.
+    for entry in excerpt_lines:
+        lineno_str, _, text = entry.partition(": ")
+        lineno = int(lineno_str)
+        assert text == raw[lineno - 1]
 
 
 @pytest.mark.asyncio

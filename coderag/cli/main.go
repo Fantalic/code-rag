@@ -49,10 +49,12 @@ QUERY / EXPLORE FROM THE CLI:
   coderag ui                        UI for cwd + open browser (:9624)
   coderag ui serve <workspace>      browser UI pinned to one workspace (:9624)
 
-MCP TOOLS (preferred for agents): get_nodes, node_details, file_dependencies,
-dead_code, detect_circular_dependencies, codebase_overview, get_source,
-query_codebase, index_coverage, what_changed. All list tools accept
-page/per_page (default 100). Each tool description refers back here.
+MCP TOOLS (preferred for agents): get_nodes, node_details, trace_calls,
+file_dependencies, dead_code, detect_circular_dependencies, codebase_overview,
+get_source, query_codebase, index_coverage, what_changed. All list tools accept
+page/per_page (default 100). query_codebase accepts optional path_filter and
+entity_type filters; trace_calls traverses callers/callees up to depth 5.
+Each tool description refers back here.
 Workspaces are per MCP session: call set_workspace(workspace) to switch this
 session, or init_workspace(workspace, path) to register a source root.
 

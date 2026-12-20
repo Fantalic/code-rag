@@ -314,7 +314,8 @@ MCP tools are wrappers over the REST API on `:9621` — scripts can call it dire
 | `exists_in_codebase` | `GET /graph/entity/exists?name=NAME` |
 | `get_nodes` / `node_details` / `codebase_overview` | `GET /graphs?label=*&max_depth=N&max_nodes=10000` + client-side filter |
 | `file_dependencies` / `detect_circular_dependencies` / `dead_code` | `GET /graphs?label=*` → derived client-side |
-| `query_codebase` | `POST /query/data` `{"query": "...", "mode": "hybrid"}` |
+| `query_codebase` | `POST /query/data` `{"query": "...", "mode": "mix"}` + client-side lexical rerank and `path_filter`/`entity_type` filters |
+| `trace_calls` | `GET /graphs?label=*` → derived call-edge BFS (`direction`, `depth`, filters) |
 | `attach_note_to_node` | `POST /graph/entity/create` (+ relation) |
 
 Example:
